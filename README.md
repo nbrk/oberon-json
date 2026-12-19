@@ -1,6 +1,6 @@
 # JSON for Oberon-07 (OBNC)
 
-A small, strict implementation of standard JSON for Oberon-07, targeting OBNC 0.17.x. The public API is split into:
+A small, strict implementation of standard JSON for Oberon-07 using OBNC. The public API is split into:
 
 - `Json` — opaque immutable value tree, result codes, options, and builders.
 - `JsonIO` — streaming callback readers/writers and a chunked byte buffer.
@@ -12,7 +12,7 @@ A small, strict implementation of standard JSON for Oberon-07, targeting OBNC 0.
 
 ## Requirements
 
-- OBNC 0.17.2 or newer
+- OBNC
 - `extConvert` from the OBNC extended library
 
 ## Parsing
