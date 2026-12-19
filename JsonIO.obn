@@ -1,0 +1,364 @@
+(*Streaming I/O adapters for JSON.
+
+Reader and Writer are opaque callback wrappers. A consumer supplies a
+Context object that extends ContextDesc and a callback procedure. Buffer is a
+chunked byte store with independent read and append positions and can be used
+as both input and output.
+*)
+MODULE JsonIO;
+
+IMPORT Json;
+
+TYPE
+  Context* = POINTER TO ContextDesc;
+  ContextDesc* = RECORD END;
+  ReadProc* = PROCEDURE (ctx: Context; VAR data: ARRAY OF BYTE; VAR count: INTEGER): Json.Result;
+  WriteProc* = PROCEDURE (ctx: Context; VAR data: ARRAY OF BYTE; count: INTEGER): Json.Result;
+  Reader* = POINTER TO ReaderDesc;
+  ReaderDesc = RECORD
+    cb: ReadProc;
+    ctx: Context
+  END;
+  Writer* = POINTER TO WriterDesc;
+  WriterDesc = RECORD
+    cb: WriteProc;
+    ctx: Context
+  END;
+  Chunk = POINTER TO ChunkDesc;
+  ChunkDesc = RECORD
+    data: ARRAY 1024 OF BYTE;
+    len: INTEGER;
+    next: Chunk
+  END;
+  Buffer* = POINTER TO BufferDesc;
+  BufferDesc = RECORD (ContextDesc)
+    head, tail: Chunk;
+    len, readPos: INTEGER;
+    readChunk: Chunk;
+    readOffset: INTEGER
+  END;
+
+(*NewReader wraps a consumer context and read callback.*)
+PROCEDURE NewReader*(ctx: Context; cb: ReadProc): Reader;
+VAR r: Reader;
+BEGIN
+  NEW(r);
+  IF r # NIL THEN
+    r.ctx := ctx;
+    r.cb := cb
+  END;
+  RETURN r
+END NewReader;
+
+(*NewWriter wraps a consumer context and write callback.*)
+PROCEDURE NewWriter*(ctx: Context; cb: WriteProc): Writer;
+VAR w: Writer;
+BEGIN
+  NEW(w);
+  IF w # NIL THEN
+    w.ctx := ctx;
+    w.cb := cb
+  END;
+  RETURN w
+END NewWriter;
+
+(*NewBuffer creates an empty chunked byte buffer.*)
+PROCEDURE NewBuffer*(): Buffer;
+VAR b: Buffer;
+BEGIN
+  NEW(b);
+  IF b # NIL THEN
+    b.head := NIL;
+    b.tail := NIL;
+    b.len := 0;
+    b.readPos := 0;
+    b.readChunk := NIL;
+    b.readOffset := 0
+  END;
+  RETURN b
+END NewBuffer;
+
+(*Read invokes a reader callback and validates its byte count.*)
+PROCEDURE Read*(r: Reader; VAR data: ARRAY OF BYTE; VAR count: INTEGER): Json.Result;
+VAR code: Json.Result;
+BEGIN
+  count := 0;
+  IF (r = NIL) OR (r.cb = NIL) THEN
+    code := Json.InvalidArgument
+  ELSE
+    code := r.cb(r.ctx, data, count);
+    IF (count < 0) OR (count > LEN(data)) THEN
+      count := 0;
+      code := Json.IoError
+    END
+  END;
+  RETURN code
+END Read;
+
+(*Write invokes a writer callback for an explicit byte range.*)
+PROCEDURE Write*(w: Writer; VAR data: ARRAY OF BYTE; count: INTEGER): Json.Result;
+VAR code: Json.Result;
+BEGIN
+  IF (w = NIL) OR (w.cb = NIL) THEN
+    code := Json.InvalidArgument
+  ELSIF (count < 0) OR (count > LEN(data)) THEN
+    code := Json.InvalidArgument
+  ELSIF count = 0 THEN
+    code := Json.Ok
+  ELSE
+    code := w.cb(w.ctx, data, count)
+  END;
+  RETURN code
+END Write;
+
+PROCEDURE AppendByte(b: Buffer; value: BYTE): BOOLEAN;
+VAR c: Chunk; ok: BOOLEAN;
+BEGIN
+  ok := TRUE;
+  IF b.tail = NIL THEN
+    NEW(c);
+    IF c = NIL THEN
+      ok := FALSE
+    ELSE
+      c.len := 0;
+      c.next := NIL;
+      b.head := c;
+      b.tail := c
+    END
+  ELSIF b.tail.len = LEN(b.tail.data) THEN
+    NEW(c);
+    IF c = NIL THEN
+      ok := FALSE
+    ELSE
+      c.len := 0;
+      c.next := NIL;
+      b.tail.next := c;
+      b.tail := c
+    END
+  END;
+  IF ok THEN
+    b.tail.data[b.tail.len] := value;
+    INC(b.tail.len);
+    INC(b.len)
+  END;
+  RETURN ok
+END AppendByte;
+
+(*BufferAppendByte appends one byte.*)
+PROCEDURE BufferAppendByte*(b: Buffer; value: BYTE): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := (b # NIL) & AppendByte(b, value);
+  RETURN ok
+END BufferAppendByte;
+
+(*BufferAppend appends len bytes from data.*)
+PROCEDURE BufferAppend*(b: Buffer; data: ARRAY OF BYTE; len: INTEGER): BOOLEAN;
+VAR i: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := (b # NIL) & (len >= 0) & (len <= LEN(data));
+  i := 0;
+  WHILE ok & (i < len) DO
+    IF AppendByte(b, data[i]) THEN
+      INC(i)
+    ELSE
+      ok := FALSE
+    END
+  END;
+  RETURN ok
+END BufferAppend;
+
+(*BufferAppendString appends the characters before the first 0X.*)
+PROCEDURE BufferAppendString*(b: Buffer; s: ARRAY OF CHAR): BOOLEAN;
+VAR i: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := b # NIL;
+  i := 0;
+  WHILE ok & (i < LEN(s)) & (s[i] # 0X) DO
+    IF AppendByte(b, ORD(s[i])) THEN
+      INC(i)
+    ELSE
+      ok := FALSE
+    END
+  END;
+  RETURN ok
+END BufferAppendString;
+
+(*BufferReset clears the buffer and its read position.*)
+PROCEDURE BufferReset*(b: Buffer);
+BEGIN
+  IF b # NIL THEN
+    b.head := NIL;
+    b.tail := NIL;
+    b.len := 0;
+    b.readPos := 0;
+    b.readChunk := NIL;
+    b.readOffset := 0
+  END
+END BufferReset;
+
+(*BufferRewind resets reading to the beginning without clearing data.*)
+PROCEDURE BufferRewind*(b: Buffer);
+BEGIN
+  IF b # NIL THEN
+    b.readPos := 0;
+    b.readChunk := b.head;
+    b.readOffset := 0
+  END
+END BufferRewind;
+
+(*BufferSet replaces the buffer contents with an explicit byte range.*)
+PROCEDURE BufferSet*(b: Buffer; data: ARRAY OF BYTE; len: INTEGER): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := (b # NIL) & (len >= 0) & (len <= LEN(data));
+  IF ok THEN
+    BufferReset(b);
+    ok := BufferAppend(b, data, len)
+  END;
+  RETURN ok
+END BufferSet;
+
+(*BufferLength returns the number of stored bytes.*)
+PROCEDURE BufferLength*(b: Buffer): INTEGER;
+VAR len: INTEGER;
+BEGIN
+  IF b = NIL THEN len := 0 ELSE len := b.len END;
+  RETURN len
+END BufferLength;
+
+(*BufferGet returns one byte, or 0 for an invalid position.*)
+PROCEDURE BufferGet*(b: Buffer; pos: INTEGER): BYTE;
+VAR c: Chunk; value: BYTE; found: BOOLEAN;
+BEGIN
+  value := 0;
+  found := FALSE;
+  IF (b # NIL) & (pos >= 0) & (pos < b.len) THEN
+    c := b.head;
+    WHILE (c # NIL) & (~found) DO
+      IF pos < c.len THEN
+        value := c.data[pos];
+        found := TRUE
+      ELSE
+        DEC(pos, c.len);
+        c := c.next
+      END
+    END
+  END;
+  RETURN value
+END BufferGet;
+
+(*BufferEqualsString compares buffer bytes with a 0X-terminated string.*)
+(*BufferEquals compares the stored bytes of two buffers.*)
+PROCEDURE BufferEquals*(a, b: Buffer): BOOLEAN;
+VAR i: INTEGER; equal: BOOLEAN;
+BEGIN
+  equal := (a # NIL) & (b # NIL) & (a.len = b.len);
+  i := 0;
+  WHILE equal & (i < a.len) DO
+    IF BufferGet(a, i) # BufferGet(b, i) THEN equal := FALSE ELSE INC(i) END
+  END;
+  RETURN equal
+END BufferEquals;
+
+PROCEDURE BufferEqualsString*(b: Buffer; s: ARRAY OF CHAR): BOOLEAN;
+VAR i, n: INTEGER; equal: BOOLEAN;
+BEGIN
+  n := 0;
+  WHILE (n < LEN(s)) & (s[n] # 0X) DO INC(n) END;
+  equal := (b # NIL) & (b.len = n);
+  i := 0;
+  WHILE equal & (i < n) DO
+    IF BufferGet(b, i) # ORD(s[i]) THEN
+      equal := FALSE
+    ELSE
+      INC(i)
+    END
+  END;
+  RETURN equal
+END BufferEqualsString;
+
+(*BufferText copies the buffer bytes into a JSON text value.*)
+PROCEDURE BufferText*(b: Buffer): Json.Text;
+VAR t: Json.Text; c: Chunk; i: INTEGER;
+BEGIN
+  t := NIL;
+  IF b # NIL THEN
+    t := Json.TextNew();
+    c := b.head;
+    WHILE (c # NIL) & (t # NIL) DO
+      i := 0;
+      WHILE i < c.len DO
+        Json.TextAppendByte(t, c.data[i]);
+        INC(i)
+      END;
+      c := c.next
+    END;
+    IF Json.AllocFailed() THEN t := NIL END
+  END;
+  RETURN t
+END BufferText;
+
+PROCEDURE BufferRead(ctx: Context; VAR data: ARRAY OF BYTE; VAR count: INTEGER): Json.Result;
+VAR b: Buffer; n, code: INTEGER;
+BEGIN
+  b := ctx(Buffer);
+  n := 0;
+  IF b = NIL THEN
+    code := Json.InvalidArgument
+  ELSE
+    IF b.readChunk = NIL THEN
+      b.readChunk := b.head;
+      b.readOffset := 0
+    END;
+    WHILE (n < LEN(data)) & (b.readPos < b.len) DO
+      WHILE (b.readChunk # NIL) & (b.readOffset >= b.readChunk.len) DO
+        b.readChunk := b.readChunk.next;
+        b.readOffset := 0
+      END;
+      IF b.readChunk = NIL THEN
+        b.readPos := b.len
+      ELSE
+        data[n] := b.readChunk.data[b.readOffset];
+        INC(n);
+        INC(b.readOffset);
+        INC(b.readPos)
+      END
+    END;
+    count := n;
+    code := Json.Ok
+  END;
+  RETURN code
+END BufferRead;
+
+PROCEDURE BufferWrite(ctx: Context; VAR data: ARRAY OF BYTE; count: INTEGER): Json.Result;
+VAR b: Buffer; code: Json.Result;
+BEGIN
+  b := ctx(Buffer);
+  IF b = NIL THEN
+    code := Json.InvalidArgument
+  ELSIF BufferAppend(b, data, count) THEN
+    code := Json.Ok
+  ELSE
+    code := Json.OutOfMemory
+  END;
+  RETURN code
+END BufferWrite;
+
+(*BufferReader creates a reader over a buffer.*)
+PROCEDURE BufferReader*(b: Buffer): Reader;
+VAR r: Reader;
+BEGIN
+  r := NewReader(b, BufferRead);
+  RETURN r
+END BufferReader;
+
+(*BufferWriter creates an append-only writer over a buffer.*)
+PROCEDURE BufferWriter*(b: Buffer): Writer;
+VAR w: Writer;
+BEGIN
+  w := NewWriter(b, BufferWrite);
+  RETURN w
+END BufferWriter;
+
+END JsonIO.

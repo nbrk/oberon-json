@@ -1,0 +1,351 @@
+(*Tests for the JSON modules. Run with: obnc JsonTests.obn *)
+MODULE JsonTests;
+
+IMPORT Out, Json, JsonIO, JsonParser, JsonValidator, JsonEmitter;
+
+VAR
+  failures, checks: INTEGER;
+
+PROCEDURE Check(cond: BOOLEAN; name: ARRAY OF CHAR);
+BEGIN
+  INC(checks);
+  IF ~cond THEN
+    INC(failures);
+    Out.String("FAIL: ");
+    Out.String(name);
+    Out.Ln
+  END
+END Check;
+
+PROCEDURE PutText(b: JsonIO.Buffer; s: ARRAY OF CHAR);
+BEGIN
+  ASSERT(JsonIO.BufferAppendString(b, s))
+END PutText;
+
+PROCEDURE PutQuote(b: JsonIO.Buffer);
+BEGIN
+  ASSERT(JsonIO.BufferAppendByte(b, 34))
+END PutQuote;
+
+PROCEDURE NewBufferFromString(s: ARRAY OF CHAR): JsonIO.Buffer;
+VAR b: JsonIO.Buffer;
+BEGIN
+  b := JsonIO.NewBuffer();
+  IF b # NIL THEN PutText(b, s) END;
+  RETURN b
+END NewBufferFromString;
+
+PROCEDURE ParseBufferOK(b: JsonIO.Buffer; VAR node: Json.Node);
+VAR err: Json.Error; opts: Json.Options; code: Json.Result;
+BEGIN
+  Json.DefaultOptions(opts);
+  code := JsonParser.ParseBuffer(b, opts, node, err);
+  IF code # Json.Ok THEN
+    Out.String("parse failed: ");
+    Out.String(err.message);
+    Out.Ln
+  END;
+  Check(code = Json.Ok, "valid JSON parses");
+  Check(node # NIL, "parsed node is non-NIL")
+END ParseBufferOK;
+
+PROCEDURE EmitOK(node: Json.Node; VAR out: JsonIO.Buffer);
+VAR opts: Json.EmitOptions; err: Json.Error;
+BEGIN
+  Json.DefaultEmitOptions(opts);
+  out := JsonIO.NewBuffer();
+  ASSERT(JsonEmitter.EmitBuffer(node, out, opts, err) = Json.Ok)
+END EmitOK;
+
+PROCEDURE FailRead(ctx: JsonIO.Context; VAR data: ARRAY OF BYTE; VAR count: INTEGER): Json.Result;
+VAR code: Json.Result;
+BEGIN
+  count := 0;
+  code := Json.IoError;
+  RETURN code
+END FailRead;
+
+PROCEDURE FailWrite(ctx: JsonIO.Context; VAR data: ARRAY OF BYTE; count: INTEGER): Json.Result;
+VAR code: Json.Result;
+BEGIN
+  code := Json.IoError;
+  RETURN code
+END FailWrite;
+
+PROCEDURE TestBasics;
+VAR n, v: Json.Node; b, out: JsonIO.Buffer;
+BEGIN
+  b := JsonIO.NewBuffer();
+  PutText(b, "{"); PutQuote(b); PutText(b, "name"); PutQuote(b); PutText(b, ":");
+  PutQuote(b); PutText(b, "Ada"); PutQuote(b); PutText(b, ",");
+  PutQuote(b); PutText(b, "n"); PutQuote(b); PutText(b, ":123,");
+  PutQuote(b); PutText(b, "ok"); PutQuote(b); PutText(b, ":true,");
+  PutQuote(b); PutText(b, "nil"); PutQuote(b); PutText(b, ":null,");
+  PutQuote(b); PutText(b, "a"); PutQuote(b); PutText(b, ":[1,2,3]}");
+  ParseBufferOK(b, n);
+  Check(Json.KindOf(Json.Get(n, "name")) = Json.KindString, "object field kind");
+  Check(Json.KindOf(Json.Get(n, "n")) = Json.KindNumber, "number kind");
+  Check(Json.KindOf(Json.Get(n, "ok")) = Json.KindBoolean, "boolean kind");
+  Check(Json.IsNull(Json.Get(n, "nil")), "null value");
+  Check(Json.Get(n, "missing") = NIL, "missing field is NIL");
+  v := Json.Get(n, "a");
+  Check(Json.Length(v) = 3, "array length");
+  Check(Json.KindOf(Json.At(v, 1)) = Json.KindNumber, "array item");
+  EmitOK(n, out);
+  Check(JsonIO.BufferLength(out) = JsonIO.BufferLength(b), "round-trip compact")
+END TestBasics;
+
+PROCEDURE TestBuilders;
+VAR ab: Json.ArrayBuilder; ob: Json.ObjectBuilder; n, child: Json.Node; out: JsonIO.Buffer;
+BEGIN
+  Json.ArrayInit(ab);
+  Json.ArrayAdd(ab, Json.Integer(1));
+  Json.ArrayAdd(ab, Json.String("x"));
+  n := Json.ArrayFinish(ab);
+  Check(Json.KindOf(n) = Json.KindArray, "builder array kind");
+  Check(Json.Length(n) = 2, "builder array length");
+
+  Json.ObjectInit(ob);
+  Json.ObjectPut(ob, "a", Json.Integer(7));
+  Json.ObjectPut(ob, "b", n);
+  child := Json.ObjectFinish(ob);
+  Check(Json.KindOf(child) = Json.KindObject, "builder object kind");
+  Check(Json.Get(child, "a") # NIL, "builder object field");
+  EmitOK(child, out);
+  Check(JsonIO.BufferLength(out) = 19, "builder round-trip length");
+
+  Json.ObjectInit(ob);
+  Json.ObjectPut(ob, "a", Json.Integer(1));
+  Json.ObjectPut(ob, "a", Json.Integer(2));
+  Check(Json.ObjectFailed(ob), "duplicate key rejected by builder");
+  Check(Json.ObjectFinish(ob) = NIL, "failed builder yields NIL")
+END TestBuilders;
+
+PROCEDURE TestErrors;
+VAR err: Json.Error; opts: Json.Options; n: Json.Node; code: Json.Result; b: JsonIO.Buffer;
+BEGIN
+  Json.DefaultOptions(opts);
+  b := JsonIO.NewBuffer(); PutText(b, "{"); PutQuote(b); PutText(b, "a"); PutQuote(b); PutText(b, ":1,}");
+  code := JsonParser.ParseBuffer(b, opts, n, err);
+  Check(code # Json.Ok, "trailing comma rejected");
+  b := JsonIO.NewBuffer(); PutText(b, "{"); PutQuote(b); PutText(b, "a"); PutQuote(b); PutText(b, ":1,"); PutQuote(b); PutText(b, "a"); PutQuote(b); PutText(b, ":2}");
+  code := JsonParser.ParseBuffer(b, opts, n, err);
+  Check(code = Json.DuplicateKey, "duplicate key rejected");
+  b := NewBufferFromString("01");
+  code := JsonParser.ParseBuffer(b, opts, n, err);
+  Check(code = Json.InvalidSyntax, "leading zero rejected");
+  b := NewBufferFromString("1 2");
+  code := JsonParser.ParseBuffer(b, opts, n, err);
+  Check(code = Json.InvalidSyntax, "trailing data rejected");
+  b := NewBufferFromString("");
+  code := JsonParser.ParseBuffer(b, opts, n, err);
+  Check(code = Json.InvalidSyntax, "empty input rejected");
+  b := NewBufferFromString("[1,2,3]");
+  code := JsonValidator.ValidateBuffer(b, opts, err);
+  Check(code = Json.Ok, "validator accepts array");
+  PutText(b, "x");
+  code := JsonValidator.ValidateBuffer(b, opts, err);
+  Check(code = Json.InvalidSyntax, "validator rejects trailing data")
+END TestErrors;
+
+PROCEDURE TestLimits;
+VAR err: Json.Error; opts: Json.Options; n: Json.Node; code: Json.Result; b: JsonIO.Buffer;
+BEGIN
+  Json.DefaultOptions(opts);
+  opts.maxDepth := 2;
+  b := NewBufferFromString("[[[]]]");
+  code := JsonParser.ParseBuffer(b, opts, n, err);
+  Check(code = Json.DepthExceeded, "depth limit enforced");
+  Json.DefaultOptions(opts);
+  opts.maxNodes := 2;
+  b := NewBufferFromString("[1,2,3]");
+  code := JsonParser.ParseBuffer(b, opts, n, err);
+  Check(code = Json.LimitExceeded, "node limit enforced");
+  Json.DefaultOptions(opts);
+  opts.maxStringBytes := 3;
+  b := JsonIO.NewBuffer(); PutQuote(b); PutText(b, "abcd"); PutQuote(b);
+  code := JsonParser.ParseBuffer(b, opts, n, err);
+  Check(code = Json.LimitExceeded, "string limit enforced");
+  Json.DefaultOptions(opts);
+  opts.maxBytes := 2;
+  b := NewBufferFromString("[1]");
+  code := JsonParser.ParseBuffer(b, opts, n, err);
+  Check(code = Json.LimitExceeded, "document limit enforced")
+END TestLimits;
+
+PROCEDURE TestStringsAndUnicode;
+VAR b, out: JsonIO.Buffer; n: Json.Node; err: Json.Error; opts: Json.Options; eopts: Json.EmitOptions;
+BEGIN
+  b := JsonIO.NewBuffer();
+  PutQuote(b); PutText(b, "a\\n\\t\\u00e9\\uD83D\\uDE00"); PutQuote(b);
+  Json.DefaultOptions(opts);
+  ASSERT(JsonParser.ParseBuffer(b, opts, n, err) = Json.Ok);
+  Json.DefaultEmitOptions(eopts);
+  eopts.escapeNonASCII := TRUE;
+  out := JsonIO.NewBuffer();
+  ASSERT(JsonEmitter.EmitBuffer(n, out, eopts, err) = Json.Ok);
+  Check(JsonIO.BufferLength(out) > 10, "ascii escaping emits output")
+END TestStringsAndUnicode;
+
+PROCEDURE TestDuplicateValidator;
+VAR b: JsonIO.Buffer; err: Json.Error; opts: Json.Options; code: Json.Result;
+BEGIN
+  Json.DefaultOptions(opts);
+  b := JsonIO.NewBuffer();
+  PutText(b, "{"); PutQuote(b); PutText(b, "a"); PutQuote(b);
+  PutText(b, ":1,"); PutQuote(b); PutText(b, "a"); PutQuote(b); PutText(b, ":2}");
+  code := JsonValidator.ValidateBuffer(b, opts, err);
+  Check(code = Json.DuplicateKey, "validator rejects duplicate keys")
+END TestDuplicateValidator;
+
+PROCEDURE TestPretty;
+VAR ob: Json.ObjectBuilder; ab: Json.ArrayBuilder; n: Json.Node; err: Json.Error; eopts: Json.EmitOptions; b: JsonIO.Buffer;
+BEGIN
+  Json.ArrayInit(ab); Json.ArrayAdd(ab, Json.Integer(1)); Json.ArrayAdd(ab, Json.Integer(2));
+  Json.ObjectInit(ob); Json.ObjectPut(ob, "a", Json.ArrayFinish(ab)); n := Json.ObjectFinish(ob);
+  Json.DefaultEmitOptions(eopts); eopts.pretty := TRUE; eopts.indent := 2;
+  b := JsonIO.NewBuffer();
+  ASSERT(JsonEmitter.EmitBuffer(n, b, eopts, err) = Json.Ok);
+  Check(JsonIO.BufferLength(b) > 10, "pretty output has content")
+END TestPretty;
+
+PROCEDURE TestReaderChunks;
+VAR r: JsonIO.Reader; n: Json.Node; err: Json.Error; opts: Json.Options; b: JsonIO.Buffer; code: Json.Result;
+BEGIN
+  b := NewBufferFromString("[true,false,null]");
+  r := JsonIO.BufferReader(b);
+  Json.DefaultOptions(opts);
+  code := JsonParser.Parse(r, opts, n, err);
+  Check(code = Json.Ok, "buffer reader parse");
+  Check(Json.Length(n) = 3, "buffer reader array length")
+END TestReaderChunks;
+
+PROCEDURE TestIOErrors;
+VAR r: JsonIO.Reader; w: JsonIO.Writer; err: Json.Error; opts: Json.Options; eopts: Json.EmitOptions; n: Json.Node; code: Json.Result;
+BEGIN
+  r := JsonIO.NewReader(NIL, FailRead);
+  Json.DefaultOptions(opts);
+  code := JsonParser.Parse(r, opts, n, err);
+  Check(code = Json.IoError, "read error propagated");
+  w := JsonIO.NewWriter(NIL, FailWrite);
+  Json.DefaultEmitOptions(eopts);
+  code := JsonEmitter.Emit(Json.Null(), w, eopts, err);
+  Check(code = Json.IoError, "write error propagated")
+END TestIOErrors;
+
+PROCEDURE TestNumbersAndStrictness;
+VAR b: JsonIO.Buffer; n: Json.Node; err: Json.Error; opts: Json.Options; code: Json.Result;
+BEGIN
+  Json.DefaultOptions(opts);
+  b := NewBufferFromString("123456789012345678901234567890");
+  code := JsonParser.ParseBuffer(b, opts, n, err);
+  Check(code = Json.Ok, "large integer token accepted");
+  Check(Json.KindOf(n) = Json.KindNumber, "large integer is number");
+  b := NewBufferFromString("-0.125e+2");
+  code := JsonParser.ParseBuffer(b, opts, n, err);
+  Check(code = Json.Ok, "exponent number accepted");
+  b := NewBufferFromString("-01");
+  code := JsonParser.ParseBuffer(b, opts, n, err);
+  Check(code = Json.InvalidSyntax, "signed leading zero rejected");
+  b := NewBufferFromString("1e");
+  code := JsonParser.ParseBuffer(b, opts, n, err);
+  Check(code = Json.InvalidSyntax, "empty exponent rejected");
+  b := NewBufferFromString("1.");
+  code := JsonParser.ParseBuffer(b, opts, n, err);
+  Check(code = Json.InvalidSyntax, "empty fraction rejected");
+  b := JsonIO.NewBuffer(); ASSERT(JsonIO.BufferAppendByte(b,239)); ASSERT(JsonIO.BufferAppendByte(b,187)); ASSERT(JsonIO.BufferAppendByte(b,191)); ASSERT(JsonIO.BufferAppendString(b,"[]"));
+  code := JsonParser.ParseBuffer(b, opts, n, err);
+  Check(code = Json.InvalidSyntax, "BOM rejected")
+END TestNumbersAndStrictness;
+
+PROCEDURE TestStringErrors;
+VAR b: JsonIO.Buffer; n: Json.Node; err: Json.Error; opts: Json.Options; code: Json.Result;
+BEGIN
+  Json.DefaultOptions(opts);
+  b := JsonIO.NewBuffer(); PutQuote(b); ASSERT(JsonIO.BufferAppendByte(b,10)); PutQuote(b);
+  code := JsonParser.ParseBuffer(b, opts, n, err);
+  Check(code = Json.InvalidSyntax, "raw control character rejected");
+  b := JsonIO.NewBuffer(); PutQuote(b); ASSERT(JsonIO.BufferAppendByte(b,92)); PutText(b,"uD800"); PutQuote(b);
+  code := JsonParser.ParseBuffer(b, opts, n, err);
+  Check(code = Json.InvalidEscape, "lone high surrogate rejected");
+  b := JsonIO.NewBuffer(); PutQuote(b); ASSERT(JsonIO.BufferAppendByte(b,255)); PutQuote(b);
+  code := JsonParser.ParseBuffer(b, opts, n, err);
+  Check(code = Json.InvalidUtf8, "invalid UTF-8 rejected")
+END TestStringErrors;
+
+PROCEDURE TestEmptyContainers;
+VAR b: JsonIO.Buffer; n: Json.Node; err: Json.Error; opts: Json.Options; code: Json.Result;
+BEGIN
+  Json.DefaultOptions(opts);
+  b := NewBufferFromString("[]");
+  code := JsonParser.ParseBuffer(b, opts, n, err);
+  Check((code = Json.Ok) & (Json.Length(n) = 0), "empty array accepted");
+  b := NewBufferFromString("{}");
+  code := JsonParser.ParseBuffer(b, opts, n, err);
+  Check((code = Json.Ok) & (Json.Length(n) = 0), "empty object accepted")
+END TestEmptyContainers;
+
+PROCEDURE TestDisabledLimits;
+VAR b: JsonIO.Buffer; n: Json.Node; err: Json.Error; opts: Json.Options; code: Json.Result;
+BEGIN
+  Json.DefaultOptions(opts);
+  opts.maxDepth := 0; opts.maxNodes := 0; opts.maxBytes := 0; opts.maxStringBytes := 0;
+  b := NewBufferFromString("[1,2,3]");
+  code := JsonParser.ParseBuffer(b, opts, n, err);
+  Check(code = Json.Ok, "zero limits disable checks")
+END TestDisabledLimits;
+
+PROCEDURE TestConversions;
+VAR b: JsonIO.Buffer; n: Json.Node; err: Json.Error; opts: Json.Options; code: Json.Result; iv: INTEGER; rv: REAL;
+BEGIN
+  Json.DefaultOptions(opts);
+  b := NewBufferFromString("42");
+  code := JsonParser.ParseBuffer(b, opts, n, err);
+  Check((code = Json.Ok) & Json.ToInteger(n, iv) & (iv = 42), "integer conversion");
+  b := NewBufferFromString("1.5");
+  code := JsonParser.ParseBuffer(b, opts, n, err);
+  Check((code = Json.Ok) & Json.ToReal(n, rv) & (rv > 1.49) & (rv < 1.51), "real conversion");
+  b := NewBufferFromString("2147483648");
+  code := JsonParser.ParseBuffer(b, opts, n, err);
+  Check((code = Json.Ok) & (~Json.ToInteger(n, iv)), "overflowing integer conversion rejected")
+END TestConversions;
+
+PROCEDURE TestBufferAPI;
+VAR b: JsonIO.Buffer; t: Json.Text; data: ARRAY 4 OF BYTE;
+BEGIN
+  b := JsonIO.NewBuffer();
+  data[0] := 65; data[1] := 0; data[2] := 66; data[3] := 67;
+  ASSERT(JsonIO.BufferSet(b, data, 4));
+  Check(JsonIO.BufferLength(b) = 4, "buffer length includes zero bytes");
+  Check(JsonIO.BufferGet(b, 1) = 0, "buffer preserves zero byte");
+  t := JsonIO.BufferText(b);
+  Check((t # NIL) & (Json.TextLen(t) = 4), "buffer text preserves length");
+  JsonIO.BufferRewind(b);
+  Check(JsonIO.BufferGet(b, 0) = 65, "buffer rewind keeps data")
+END TestBufferAPI;
+
+BEGIN
+  failures := 0;
+  checks := 0;
+  TestBasics;
+  TestBuilders;
+  TestErrors;
+  TestLimits;
+  TestStringsAndUnicode;
+  TestDuplicateValidator;
+  TestPretty;
+  TestReaderChunks;
+  TestIOErrors;
+  TestNumbersAndStrictness;
+  TestStringErrors;
+  TestEmptyContainers;
+  TestDisabledLimits;
+  TestConversions;
+  TestBufferAPI;
+  Out.String("checks: ");
+  Out.Int(checks, 0);
+  Out.String(", failures: ");
+  Out.Int(failures, 0);
+  Out.Ln;
+  IF failures # 0 THEN ASSERT(FALSE) END
+END JsonTests.

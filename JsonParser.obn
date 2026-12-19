@@ -1,0 +1,83 @@
+(*Standard JSON parser producing an immutable Json.Node tree.
+The parser requires exactly one JSON value, accepts only RFC 8259 whitespace,
+and reports strict errors for invalid UTF-8, bad escapes, duplicate keys,
+trailing data, and configured resource limits.
+*)
+MODULE JsonParser;
+
+IMPORT Json, JsonIO, JsonCore;
+
+(*Parse reads one JSON document through a streaming reader.*)
+PROCEDURE Parse*(reader: JsonIO.Reader; options: Json.Options; VAR node: Json.Node; VAR err: Json.Error): Json.Result;
+VAR s: JsonCore.State; code: Json.Result;
+BEGIN
+  node := NIL;
+  IF reader = NIL THEN
+    Json.SetError(err, Json.InvalidArgument, 0, 1, 1, "reader is NIL");
+    code := Json.InvalidArgument
+  ELSE
+    JsonCore.Init(s, reader, options, JsonCore.ModeParse);
+    code := JsonCore.ParseDocument(s, node);
+    JsonCore.Error(s, err);
+    IF code # Json.Ok THEN node := NIL END
+  END;
+  RETURN code
+END Parse;
+
+(*ParseBuffer parses a buffer from its current read position.*)
+PROCEDURE ParseBuffer*(buffer: JsonIO.Buffer; options: Json.Options; VAR node: Json.Node; VAR err: Json.Error): Json.Result;
+VAR reader: JsonIO.Reader; code: Json.Result;
+BEGIN
+  reader := JsonIO.BufferReader(buffer);
+  IF buffer = NIL THEN
+    Json.SetError(err, Json.InvalidArgument, 0, 1, 1, "buffer is NIL");
+    code := Json.InvalidArgument
+  ELSIF reader = NIL THEN
+    Json.SetError(err, Json.OutOfMemory, 0, 1, 1, "out of memory");
+    code := Json.OutOfMemory
+  ELSE
+    code := Parse(reader, options, node, err)
+  END;
+  RETURN code
+END ParseBuffer;
+
+(*ParseBytes parses an explicit byte range.*)
+PROCEDURE ParseBytes*(VAR data: ARRAY OF BYTE; len: INTEGER; options: Json.Options; VAR node: Json.Node; VAR err: Json.Error): Json.Result;
+VAR buffer: JsonIO.Buffer; code: Json.Result;
+BEGIN
+  IF (len < 0) OR (len > LEN(data)) THEN
+    Json.SetError(err, Json.InvalidArgument, 0, 1, 1, "invalid byte range");
+    code := Json.InvalidArgument
+  ELSE
+    buffer := JsonIO.NewBuffer();
+    IF buffer = NIL THEN
+    Json.SetError(err, Json.OutOfMemory, 0, 1, 1, "out of memory");
+    code := Json.OutOfMemory
+  ELSIF ~JsonIO.BufferAppend(buffer, data, len) THEN
+    Json.SetError(err, Json.OutOfMemory, 0, 1, 1, "out of memory");
+    code := Json.OutOfMemory
+  ELSE
+    code := ParseBuffer(buffer, options, node, err)
+    END
+  END;
+  RETURN code
+END ParseBytes;
+
+(*ParseString parses a 0X-terminated string.*)
+PROCEDURE ParseString*(text: ARRAY OF CHAR; options: Json.Options; VAR node: Json.Node; VAR err: Json.Error): Json.Result;
+VAR buffer: JsonIO.Buffer; code: Json.Result;
+BEGIN
+  buffer := JsonIO.NewBuffer();
+  IF buffer = NIL THEN
+    Json.SetError(err, Json.OutOfMemory, 0, 1, 1, "out of memory");
+    code := Json.OutOfMemory
+  ELSIF ~JsonIO.BufferAppendString(buffer, text) THEN
+    Json.SetError(err, Json.OutOfMemory, 0, 1, 1, "out of memory");
+    code := Json.OutOfMemory
+  ELSE
+    code := ParseBuffer(buffer, options, node, err)
+  END;
+  RETURN code
+END ParseString;
+
+END JsonParser.

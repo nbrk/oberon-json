@@ -1,0 +1,950 @@
+(*JSON value model, result codes, and immutable builders.
+
+Public JSON nodes are opaque pointers. NIL means "no node"; a JSON null value
+is represented by a non-NIL node of kind KindNull. Strings are UTF-8 byte
+sequences with explicit lengths, so embedded 0X characters are supported.
+*)
+MODULE Json;
+
+IMPORT extConvert;
+
+CONST
+  Ok* = 0;
+  InvalidSyntax* = 1;
+  InvalidUtf8* = 2;
+  InvalidEscape* = 3;
+  DuplicateKey* = 4;
+  DepthExceeded* = 5;
+  LimitExceeded* = 6;
+  IoError* = 7;
+  OutOfMemory* = 8;
+  InvalidArgument* = 9;
+
+  KindInvalid* = 0;
+  KindNull* = 1;
+  KindBoolean* = 2;
+  KindNumber* = 3;
+  KindString* = 4;
+  KindArray* = 5;
+  KindObject* = 6;
+
+TYPE
+  Result* = INTEGER;
+  Kind* = INTEGER;
+  Error* = RECORD
+    code*: Result;
+    offset*, line*, column*: INTEGER;
+    message*: ARRAY 96 OF CHAR
+  END;
+  Options* = RECORD
+    maxDepth*, maxBytes*, maxStringBytes*, maxNodes*: INTEGER
+  END;
+  EmitOptions* = RECORD
+    pretty*: BOOLEAN;
+    indent*: INTEGER;
+    escapeNonASCII*: BOOLEAN
+  END;
+  Node* = POINTER TO NodeDesc;
+  Text* = POINTER TO TextDesc;
+  Chunk = POINTER TO ChunkDesc;
+  ChunkDesc = RECORD
+    data: ARRAY 1024 OF BYTE;
+    len: INTEGER;
+    next: Chunk
+  END;
+  TextDesc = RECORD
+    len: INTEGER;
+    head, tail: Chunk
+  END;
+  Number = RECORD
+    text: Text;
+    isInt: BOOLEAN
+  END;
+  Item = POINTER TO ItemDesc;
+  ItemDesc = RECORD
+    key: Text;
+    value: Node;
+    next: Item
+  END;
+  Children = RECORD
+    isObject: BOOLEAN;
+    len: INTEGER;
+    first, last: Item
+  END;
+  NodeDesc = RECORD
+    kind: Kind;
+    boolVal: BOOLEAN;
+    text: Text;
+    number: Number;
+    children: Children
+  END;
+  ArrayBuilder* = RECORD
+    node: Node;
+    active: BOOLEAN;
+    failed: BOOLEAN
+  END;
+  ObjectBuilder* = RECORD
+    node: Node;
+    active: BOOLEAN;
+    failed: BOOLEAN
+  END;
+
+VAR
+  allocFailed: BOOLEAN;
+  textFailed: BOOLEAN;
+
+(*DefaultOptions sets conservative parser limits. A zero limit disables the corresponding check.*)
+PROCEDURE DefaultOptions*(VAR o: Options);
+BEGIN
+  o.maxDepth := 128;
+  o.maxBytes := 16 * 1024 * 1024;
+  o.maxStringBytes := 4 * 1024 * 1024;
+  o.maxNodes := 100000
+END DefaultOptions;
+
+(*DefaultEmitOptions selects compact UTF-8 output with two-space pretty indentation.*)
+PROCEDURE DefaultEmitOptions*(VAR o: EmitOptions);
+BEGIN
+  o.pretty := FALSE;
+  o.indent := 2;
+  o.escapeNonASCII := FALSE
+END DefaultEmitOptions;
+
+PROCEDURE ClearError*(VAR err: Error);
+BEGIN
+  err.code := Ok;
+  err.offset := 0;
+  err.line := 1;
+  err.column := 1;
+  err.message[0] := 0X
+END ClearError;
+
+PROCEDURE SetError*(VAR err: Error; code, offset, line, column: INTEGER; msg: ARRAY OF CHAR);
+VAR i: INTEGER;
+BEGIN
+  err.code := code;
+  err.offset := offset;
+  err.line := line;
+  err.column := column;
+  i := 0;
+  WHILE (i < LEN(err.message) - 1) & (msg[i] # 0X) DO
+    err.message[i] := msg[i];
+    INC(i)
+  END;
+  err.message[i] := 0X
+END SetError;
+
+PROCEDURE AllocFailed*(): BOOLEAN;
+BEGIN
+  RETURN allocFailed OR textFailed
+END AllocFailed;
+
+PROCEDURE ResetAlloc*();
+BEGIN
+  allocFailed := FALSE;
+  textFailed := FALSE
+END ResetAlloc;
+
+PROCEDURE TextNew*(): Text;
+VAR t: Text;
+BEGIN
+  NEW(t);
+  IF t = NIL THEN
+    allocFailed := TRUE
+  ELSE
+    t.len := 0;
+    t.head := NIL;
+    t.tail := NIL
+  END;
+  RETURN t
+END TextNew;
+
+PROCEDURE TextLen*(t: Text): INTEGER;
+VAR len: INTEGER;
+BEGIN
+  IF t = NIL THEN len := 0 ELSE len := t.len END;
+  RETURN len
+END TextLen;
+
+PROCEDURE TextAppendByte*(t: Text; b: BYTE);
+VAR c: Chunk; done: BOOLEAN;
+BEGIN
+  IF t = NIL THEN
+    textFailed := TRUE
+  ELSE
+    done := FALSE;
+    IF t.tail = NIL THEN
+      NEW(c);
+      IF c = NIL THEN
+        textFailed := TRUE;
+        done := TRUE
+      ELSE
+        c.len := 0;
+        c.next := NIL;
+        t.head := c;
+        t.tail := c
+      END
+    ELSIF t.tail.len = LEN(t.tail.data) THEN
+      NEW(c);
+      IF c = NIL THEN
+        textFailed := TRUE;
+        done := TRUE
+      ELSE
+        c.len := 0;
+        c.next := NIL;
+        t.tail.next := c;
+        t.tail := c
+      END
+    END;
+    IF ~done THEN
+      t.tail.data[t.tail.len] := b;
+      INC(t.tail.len);
+      INC(t.len)
+    END
+  END
+END TextAppendByte;
+
+PROCEDURE TextAppend*(t: Text; s: ARRAY OF CHAR; n: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  i := 0;
+  WHILE (i < n) & (i < LEN(s)) DO
+    TextAppendByte(t, ORD(s[i]));
+    INC(i)
+  END
+END TextAppend;
+
+PROCEDURE TextGet*(t: Text; pos: INTEGER): BYTE;
+VAR c: Chunk; value: BYTE; found: BOOLEAN;
+BEGIN
+  value := 0;
+  found := FALSE;
+  IF (t # NIL) & (pos >= 0) & (pos < t.len) THEN
+    c := t.head;
+    WHILE (c # NIL) & (~found) DO
+      IF pos < c.len THEN
+        value := c.data[pos];
+        found := TRUE
+      ELSE
+        DEC(pos, c.len);
+        c := c.next
+      END
+    END
+  END;
+  RETURN value
+END TextGet;
+
+PROCEDURE TextCopy*(src, dst: Text);
+VAR c: Chunk; i: INTEGER;
+BEGIN
+  IF (src = NIL) OR (dst = NIL) THEN
+    textFailed := TRUE
+  ELSE
+    c := src.head;
+    WHILE c # NIL DO
+      i := 0;
+      WHILE i < c.len DO
+        TextAppendByte(dst, c.data[i]);
+        INC(i)
+      END;
+      c := c.next
+    END
+  END
+END TextCopy;
+
+PROCEDURE TextEquals*(a, b: Text): BOOLEAN;
+VAR i: INTEGER; equal: BOOLEAN;
+BEGIN
+  equal := (a # NIL) & (b # NIL);
+  IF equal THEN
+    IF a.len # b.len THEN
+      equal := FALSE
+    ELSE
+      i := 0;
+      WHILE (i < a.len) & equal DO
+        IF TextGet(a, i) # TextGet(b, i) THEN
+          equal := FALSE
+        ELSE
+          INC(i)
+        END
+      END
+    END
+  END;
+  RETURN equal
+END TextEquals;
+
+PROCEDURE ValidUtf8*(t: Text): BOOLEAN;
+VAR i: INTEGER; b, b2: BYTE; valid: BOOLEAN;
+BEGIN
+  valid := TRUE;
+  i := 0;
+  IF t # NIL THEN
+    WHILE (i < t.len) & valid DO
+      b := TextGet(t, i);
+      IF b < 128 THEN
+        INC(i)
+      ELSIF (b >= 194) & (b <= 223) THEN
+        IF i + 1 >= t.len THEN
+          valid := FALSE
+        ELSE
+          b2 := TextGet(t, i + 1);
+          IF (b2 < 128) OR (b2 > 191) THEN
+            valid := FALSE
+          ELSE
+            INC(i, 2)
+          END
+        END
+      ELSIF (b >= 224) & (b <= 239) THEN
+        IF i + 2 >= t.len THEN
+          valid := FALSE
+        ELSE
+          b2 := TextGet(t, i + 1);
+          IF (b = 224) & ((b2 < 160) OR (b2 > 191)) THEN valid := FALSE END;
+          IF (b = 237) & ((b2 < 128) OR (b2 > 159)) THEN valid := FALSE END;
+          IF ((b >= 225) & (b <= 236)) OR ((b >= 238) & (b <= 239)) THEN
+            IF (b2 < 128) OR (b2 > 191) THEN valid := FALSE END
+          END;
+          IF (TextGet(t, i + 2) < 128) OR (TextGet(t, i + 2) > 191) THEN
+            valid := FALSE
+          END;
+          IF valid THEN INC(i, 3) END
+        END
+      ELSIF (b >= 240) & (b <= 244) THEN
+        IF i + 3 >= t.len THEN
+          valid := FALSE
+        ELSE
+          b2 := TextGet(t, i + 1);
+          IF (b = 240) & ((b2 < 144) OR (b2 > 191)) THEN valid := FALSE END;
+          IF (b = 244) & ((b2 < 128) OR (b2 > 143)) THEN valid := FALSE END;
+          IF (b >= 241) & (b <= 243) THEN
+            IF (b2 < 128) OR (b2 > 191) THEN valid := FALSE END
+          END;
+          IF (TextGet(t, i + 2) < 128) OR (TextGet(t, i + 2) > 191) THEN valid := FALSE END;
+          IF (TextGet(t, i + 3) < 128) OR (TextGet(t, i + 3) > 191) THEN valid := FALSE END;
+          IF valid THEN INC(i, 4) END
+        END
+      ELSE
+        valid := FALSE
+      END
+    END
+  END;
+  RETURN valid
+END ValidUtf8;
+
+PROCEDURE NewNode(kind: Kind): Node;
+VAR n: Node;
+BEGIN
+  NEW(n);
+  IF n = NIL THEN
+    allocFailed := TRUE
+  ELSE
+    n.kind := kind;
+    n.boolVal := FALSE;
+    n.text := TextNew();
+    n.number.text := TextNew();
+    n.number.isInt := FALSE;
+    n.children.isObject := kind = KindObject;
+    n.children.len := 0;
+    n.children.first := NIL;
+    n.children.last := NIL;
+    IF (n.text = NIL) OR (n.number.text = NIL) THEN
+      n := NIL
+    END
+  END;
+  RETURN n
+END NewNode;
+
+(*Null returns a non-NIL node representing JSON null.*)
+PROCEDURE Null*(): Node;
+BEGIN
+  RETURN NewNode(KindNull)
+END Null;
+
+(*Boolean constructs a JSON boolean node.*)
+PROCEDURE Boolean*(value: BOOLEAN): Node;
+VAR n: Node;
+BEGIN
+  n := NewNode(KindBoolean);
+  IF n # NIL THEN n.boolVal := value END;
+  RETURN n
+END Boolean;
+
+(*String constructs a UTF-8 JSON string node, or NIL if s is not valid UTF-8.*)
+PROCEDURE String*(s: ARRAY OF CHAR): Node;
+VAR n: Node; i: INTEGER; ok: BOOLEAN;
+BEGIN
+  n := NewNode(KindString);
+  ok := n # NIL;
+  IF ok THEN
+    i := 0;
+    WHILE (i < LEN(s)) & (s[i] # 0X) DO
+      TextAppendByte(n.text, ORD(s[i]));
+      INC(i)
+    END;
+    ok := (~textFailed) & ValidUtf8(n.text)
+  END;
+  IF ~ok THEN n := NIL END;
+  RETURN n
+END String;
+
+(*StringBytes constructs a JSON string from an explicit UTF-8 byte range.*)
+PROCEDURE StringBytes*(VAR data: ARRAY OF BYTE; len: INTEGER): Node;
+VAR n: Node; i: INTEGER; ok: BOOLEAN;
+BEGIN
+  n := NIL;
+  ok := (len >= 0) & (len <= LEN(data));
+  IF ok THEN
+    n := NewNode(KindString);
+    ok := n # NIL
+  END;
+  IF ok THEN
+    i := 0;
+    WHILE i < len DO
+      TextAppendByte(n.text, data[i]);
+      INC(i)
+    END;
+    ok := (~textFailed) & ValidUtf8(n.text)
+  END;
+  IF ~ok THEN n := NIL END;
+  RETURN n
+END StringBytes;
+
+PROCEDURE StringText*(text: Text): Node;
+VAR n: Node; ok: BOOLEAN;
+BEGIN
+  n := NIL;
+  ok := (text # NIL) & ValidUtf8(text);
+  IF ok THEN
+    n := NewNode(KindString);
+    ok := n # NIL
+  END;
+  IF ok THEN
+    TextCopy(text, n.text);
+    ok := ~textFailed
+  END;
+  IF ~ok THEN n := NIL END;
+  RETURN n
+END StringText;
+
+(*NumberNode validates and preserves an exact JSON number token.*)
+PROCEDURE NumberNode*(raw: Text): Node;
+VAR n: Node; i: INTEGER; c: BYTE; isInt, ok: BOOLEAN;
+BEGIN
+  n := NIL;
+  ok := (raw # NIL) & (raw.len > 0) & ValidUtf8(raw);
+  IF ok THEN
+    i := 0;
+    IF TextGet(raw, i) = ORD("-") THEN INC(i) END;
+    IF i >= raw.len THEN
+      ok := FALSE
+    ELSE
+      c := TextGet(raw, i);
+      IF c = ORD("0") THEN
+        INC(i);
+        IF (i < raw.len) & (TextGet(raw, i) >= ORD("0")) & (TextGet(raw, i) <= ORD("9")) THEN ok := FALSE END
+      ELSIF (c >= ORD("1")) & (c <= ORD("9")) THEN
+        WHILE (i < raw.len) & (TextGet(raw, i) >= ORD("0")) & (TextGet(raw, i) <= ORD("9")) DO INC(i) END
+      ELSE
+        ok := FALSE
+      END
+    END;
+    isInt := TRUE;
+    IF ok & (i < raw.len) & (TextGet(raw, i) = ORD(".")) THEN
+      isInt := FALSE;
+      INC(i);
+      IF (i >= raw.len) OR (TextGet(raw, i) < ORD("0")) OR (TextGet(raw, i) > ORD("9")) THEN
+        ok := FALSE
+      ELSE
+        WHILE (i < raw.len) & (TextGet(raw, i) >= ORD("0")) & (TextGet(raw, i) <= ORD("9")) DO INC(i) END
+      END
+    END;
+    IF ok & (i < raw.len) & ((TextGet(raw, i) = ORD("e")) OR (TextGet(raw, i) = ORD("E"))) THEN
+      isInt := FALSE;
+      INC(i);
+      IF (i < raw.len) & ((TextGet(raw, i) = ORD("+")) OR (TextGet(raw, i) = ORD("-"))) THEN INC(i) END;
+      IF (i >= raw.len) OR (TextGet(raw, i) < ORD("0")) OR (TextGet(raw, i) > ORD("9")) THEN
+        ok := FALSE
+      ELSE
+        WHILE (i < raw.len) & (TextGet(raw, i) >= ORD("0")) & (TextGet(raw, i) <= ORD("9")) DO INC(i) END
+      END
+    END;
+    IF i # raw.len THEN ok := FALSE END
+  END;
+  IF ok THEN
+    n := NewNode(KindNumber);
+    IF n = NIL THEN
+      ok := FALSE
+    ELSE
+      TextCopy(raw, n.number.text);
+      n.number.isInt := isInt;
+      IF textFailed THEN
+        n := NIL;
+        ok := FALSE
+      END
+    END
+  END;
+  RETURN n
+END NumberNode;
+
+(*Integer constructs a JSON number from an INTEGER.*)
+PROCEDURE Integer*(value: INTEGER): Node;
+VAR n: Node; s: ARRAY 32 OF CHAR; i, j, len, v, d: INTEGER; neg: BOOLEAN;
+BEGIN
+  n := NewNode(KindNumber);
+  IF n # NIL THEN
+    IF value = -2147483647 - 1 THEN
+      s[0] := "-"; s[1] := "2"; s[2] := "1"; s[3] := "4"; s[4] := "7";
+      s[5] := "4"; s[6] := "8"; s[7] := "3"; s[8] := "6"; s[9] := "4"; s[10] := "8";
+      len := 11
+    ELSE
+      neg := value < 0;
+      IF neg THEN v := -value ELSE v := value END;
+      IF v = 0 THEN
+        s[0] := "0";
+        len := 1
+      ELSE
+        i := 0;
+        WHILE v > 0 DO
+          s[i] := CHR(ORD("0") + v MOD 10);
+          v := v DIV 10;
+          INC(i)
+        END;
+        len := i;
+        IF neg THEN
+          s[len] := "-";
+          INC(len)
+        END;
+        i := 0;
+        j := len - 1;
+        WHILE i < j DO
+          d := ORD(s[i]);
+          s[i] := s[j];
+          s[j] := CHR(d);
+          INC(i);
+          DEC(j)
+        END
+      END
+    END;
+    TextAppend(n.number.text, s, len);
+    n.number.isInt := TRUE;
+    IF textFailed THEN n := NIL END
+  END;
+  RETURN n
+END Integer;
+
+(*Real constructs a JSON number from a finite REAL.*)
+PROCEDURE Real*(value: REAL): Node;
+VAR n: Node; s: ARRAY 128 OF CHAR; done: BOOLEAN; len: INTEGER;
+BEGIN
+  n := NewNode(KindNumber);
+  IF n # NIL THEN
+    IF (value # value) OR (value > 1.0E308) OR (value < -1.0E308) THEN
+      n := NIL
+    ELSE
+      extConvert.RealToString(value, s, done);
+      IF ~done THEN
+        n := NIL
+      ELSE
+        len := 0;
+        WHILE (len < LEN(s)) & (s[len] # 0X) DO INC(len) END;
+        TextAppend(n.number.text, s, len);
+        n.number.isInt := FALSE;
+        IF textFailed THEN n := NIL END
+      END
+    END
+  END;
+  RETURN n
+END Real;
+
+(*ToInteger converts an exact integer token to INTEGER and rejects fractions, exponents, or overflow.*)
+PROCEDURE ToInteger*(n: Node; VAR value: INTEGER): BOOLEAN;
+VAR text: Text; i, len, v, digit: INTEGER; neg, ok: BOOLEAN;
+BEGIN
+  value := 0;
+  ok := (n # NIL) & (n.kind = KindNumber);
+  IF ok THEN
+    text := n.number.text;
+    len := TextLen(text);
+    i := 0;
+    neg := FALSE;
+    IF (i < len) & (TextGet(text, i) = ORD("-")) THEN
+      neg := TRUE;
+      INC(i)
+    END;
+    ok := i < len;
+    IF ok & (TextGet(text, i) = ORD("0")) THEN
+      ok := (i = len - 1)
+    ELSIF ok THEN
+      IF (TextGet(text, i) < ORD("1")) OR (TextGet(text, i) > ORD("9")) THEN
+        ok := FALSE
+      ELSE
+        v := 0;
+        WHILE ok & (i < len) DO
+          digit := TextGet(text, i);
+          IF (digit < ORD("0")) OR (digit > ORD("9")) THEN
+            ok := FALSE
+          ELSIF (neg & (i = len - 1) & (v = 214748364) & (digit = ORD("8")) &
+                 (len = 11)) THEN
+            value := -2147483647 - 1;
+            ok := TRUE;
+            i := len
+          ELSIF v > (2147483647 - (digit - ORD("0"))) DIV 10 THEN
+            ok := FALSE
+          ELSE
+            v := v * 10 + (digit - ORD("0"));
+            INC(i)
+          END
+        END;
+        IF ok & (value # -2147483647 - 1) THEN
+          IF neg THEN value := -v ELSE value := v END
+        END
+      END
+    END
+  END;
+  RETURN ok
+END ToInteger;
+
+(*ToReal converts a JSON number to a finite REAL when representable.*)
+PROCEDURE ToReal*(n: Node; VAR value: REAL): BOOLEAN;
+VAR text: Text; i, len, dst: INTEGER; buf: ARRAY 160 OF CHAR; done: BOOLEAN;
+BEGIN
+  value := 0.0;
+  done := FALSE;
+  IF (n # NIL) & (n.kind = KindNumber) THEN
+    text := n.number.text;
+    len := TextLen(text);
+    IF (len > 0) & (len < LEN(buf) - 2) THEN
+      i := 0;
+      dst := 0;
+      WHILE i < len DO
+        buf[dst] := CHR(TextGet(text, i));
+        INC(dst); INC(i)
+      END;
+      (* extConvert expects a decimal point; insert one if absent. *)
+      i := 0;
+      IF (buf[0] = "-") THEN i := 1 END;
+      WHILE (i < dst) & (buf[i] # "e") & (buf[i] # "E") & (buf[i] # ".") DO INC(i) END;
+      IF (i = dst) OR (buf[i] # ".") THEN
+        IF i < dst THEN
+          dst := dst + 1;
+          WHILE dst > i + 1 DO
+            buf[dst - 1] := buf[dst - 2];
+            DEC(dst)
+          END;
+          buf[i] := ".";
+          buf[i + 1] := "0";
+          dst := len + 2
+        ELSE
+          buf[dst] := "."; INC(dst);
+          buf[dst] := "0"; INC(dst)
+        END
+      END;
+      buf[dst] := 0X;
+      extConvert.StringToReal(buf, value, done)
+    END
+  END;
+  RETURN done
+END ToReal;
+
+PROCEDURE Array*(): Node;
+BEGIN
+  RETURN NewNode(KindArray)
+END Array;
+
+PROCEDURE Object*(): Node;
+BEGIN
+  RETURN NewNode(KindObject)
+END Object;
+
+(*KindOf returns the node kind, or KindInvalid for NIL.*)
+PROCEDURE KindOf*(n: Node): Kind;
+VAR kind: Kind;
+BEGIN
+  IF n = NIL THEN kind := KindInvalid ELSE kind := n.kind END;
+  RETURN kind
+END KindOf;
+
+(*IsNull reports whether n is a JSON null node.*)
+PROCEDURE IsNull*(n: Node): BOOLEAN;
+BEGIN
+  RETURN (n # NIL) & (n.kind = KindNull)
+END IsNull;
+
+(*BoolValue extracts a boolean and returns FALSE for a wrong kind.*)
+PROCEDURE BoolValue*(n: Node; VAR value: BOOLEAN): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := (n # NIL) & (n.kind = KindBoolean);
+  IF ok THEN value := n.boolVal END;
+  RETURN ok
+END BoolValue;
+
+(*NumberText returns the exact source token of a JSON number.*)
+PROCEDURE NumberText*(n: Node; VAR text: Text): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := (n # NIL) & (n.kind = KindNumber);
+  IF ok THEN text := n.number.text END;
+  RETURN ok
+END NumberText;
+
+(*TextValue returns the UTF-8 bytes of a JSON string.*)
+PROCEDURE TextValue*(n: Node; VAR text: Text): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := (n # NIL) & (n.kind = KindString);
+  IF ok THEN text := n.text END;
+  RETURN ok
+END TextValue;
+
+(*Length returns the number of array elements or object fields.*)
+PROCEDURE Length*(n: Node): INTEGER;
+VAR len: INTEGER;
+BEGIN
+  IF (n = NIL) OR ((n.kind # KindArray) & (n.kind # KindObject)) THEN
+    len := -1
+  ELSE
+    len := n.children.len
+  END;
+  RETURN len
+END Length;
+
+PROCEDURE ValueAt*(n: Node; index: INTEGER): Node;
+VAR item: Item; i: INTEGER; value: Node;
+BEGIN
+  value := NIL;
+  IF (n # NIL) & ((n.kind = KindArray) OR (n.kind = KindObject)) & (index >= 0) & (index < n.children.len) THEN
+    item := n.children.first;
+    i := 0;
+    WHILE (item # NIL) & (i < index) DO
+      item := item.next;
+      INC(i)
+    END;
+    IF item # NIL THEN value := item.value END
+  END;
+  RETURN value
+END ValueAt;
+
+(*At returns an array element, or NIL when absent.*)
+PROCEDURE At*(n: Node; index: INTEGER): Node;
+VAR value: Node;
+BEGIN
+  IF (n # NIL) & (n.kind = KindArray) THEN
+    value := ValueAt(n, index)
+  ELSE
+    value := NIL
+  END;
+  RETURN value
+END At;
+
+PROCEDURE GetText*(n: Node; key: Text): Node;
+VAR item: Item; value: Node;
+BEGIN
+  value := NIL;
+  IF (n # NIL) & (n.kind = KindObject) & (key # NIL) THEN
+    item := n.children.first;
+    WHILE (item # NIL) & (value = NIL) DO
+      IF TextEquals(item.key, key) THEN value := item.value END;
+      item := item.next
+    END
+  END;
+  RETURN value
+END GetText;
+
+(*Get returns an object field by UTF-8 key, or NIL when absent.*)
+PROCEDURE Get*(n: Node; key: ARRAY OF CHAR): Node;
+VAR t: Text; i: INTEGER; value: Node;
+BEGIN
+  value := NIL;
+  t := TextNew();
+  IF t # NIL THEN
+    i := 0;
+    WHILE (i < LEN(key)) & (key[i] # 0X) DO
+      TextAppendByte(t, ORD(key[i]));
+      INC(i)
+    END;
+    value := GetText(n, t)
+  END;
+  RETURN value
+END Get;
+
+PROCEDURE KeyAt*(n: Node; index: INTEGER; VAR key: Text): BOOLEAN;
+VAR item: Item; i: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := FALSE;
+  IF (n # NIL) & (n.kind = KindObject) & (index >= 0) & (index < n.children.len) THEN
+    item := n.children.first;
+    i := 0;
+    WHILE (item # NIL) & (i < index) DO
+      item := item.next;
+      INC(i)
+    END;
+    IF item # NIL THEN
+      key := item.key;
+      ok := TRUE
+    END
+  END;
+  RETURN ok
+END KeyAt;
+
+(*ArrayInit starts building an immutable JSON array.*)
+PROCEDURE ArrayInit*(VAR b: ArrayBuilder);
+BEGIN
+  b.node := NewNode(KindArray);
+  b.active := b.node # NIL;
+  b.failed := b.node = NIL
+END ArrayInit;
+
+(*ArrayAdd appends a non-NIL node to an active array builder.*)
+PROCEDURE ArrayAdd*(VAR b: ArrayBuilder; value: Node);
+VAR item: Item; ok: BOOLEAN;
+BEGIN
+  ok := b.active & (b.node # NIL) & (value # NIL);
+  IF ok THEN
+    NEW(item);
+    IF item = NIL THEN
+      allocFailed := TRUE;
+      ok := FALSE
+    ELSE
+      item.key := NIL;
+      item.value := value;
+      item.next := NIL;
+      IF b.node.children.last = NIL THEN
+        b.node.children.first := item
+      ELSE
+        b.node.children.last.next := item
+      END;
+      b.node.children.last := item;
+      INC(b.node.children.len)
+    END
+  END;
+  IF ~ok THEN b.failed := TRUE END
+END ArrayAdd;
+
+(*ArrayFinish returns the immutable array and closes the builder.*)
+PROCEDURE ArrayFinish*(VAR b: ArrayBuilder): Node;
+VAR n: Node;
+BEGIN
+  n := NIL;
+  IF b.active & (~b.failed) THEN n := b.node END;
+  b.active := FALSE;
+  RETURN n
+END ArrayFinish;
+
+(*ArrayDiscard abandons an active array builder.*)
+PROCEDURE ArrayDiscard*(VAR b: ArrayBuilder);
+BEGIN
+  b.active := FALSE;
+  b.failed := FALSE;
+  b.node := NIL
+END ArrayDiscard;
+
+(*ObjectInit starts building an immutable JSON object.*)
+PROCEDURE ObjectInit*(VAR b: ObjectBuilder);
+BEGIN
+  b.node := NewNode(KindObject);
+  b.active := b.node # NIL;
+  b.failed := b.node = NIL
+END ObjectInit;
+
+PROCEDURE ArrayFailed*(VAR b: ArrayBuilder): BOOLEAN;
+BEGIN
+  RETURN (~b.active) OR b.failed
+END ArrayFailed;
+
+PROCEDURE ObjectFailed*(VAR b: ObjectBuilder): BOOLEAN;
+BEGIN
+  RETURN (~b.active) OR b.failed
+END ObjectFailed;
+
+PROCEDURE ObjectHasKeyText*(VAR b: ObjectBuilder; key: Text): BOOLEAN;
+VAR item: Item; found: BOOLEAN;
+BEGIN
+  found := FALSE;
+  IF (b.node # NIL) & (key # NIL) THEN
+    item := b.node.children.first;
+    WHILE (item # NIL) & (~found) DO
+      IF TextEquals(item.key, key) THEN found := TRUE END;
+      item := item.next
+    END
+  END;
+  RETURN found
+END ObjectHasKeyText;
+
+PROCEDURE ObjectPutText*(VAR b: ObjectBuilder; key: Text; value: Node);
+VAR item, copy: Item; ok: BOOLEAN;
+BEGIN
+  ok := b.active & (b.node # NIL) & (key # NIL) & (value # NIL) & ValidUtf8(key);
+  IF ok THEN
+    item := b.node.children.first;
+    WHILE (item # NIL) & ok DO
+      IF TextEquals(item.key, key) THEN ok := FALSE END;
+      item := item.next
+    END
+  END;
+  IF ok THEN
+    NEW(copy);
+    IF copy = NIL THEN
+      allocFailed := TRUE;
+      ok := FALSE
+    ELSE
+      copy.key := TextNew();
+      copy.value := value;
+      copy.next := NIL;
+      IF copy.key = NIL THEN ok := FALSE END
+    END
+  END;
+  IF ok THEN
+    TextCopy(key, copy.key);
+    IF textFailed THEN
+      ok := FALSE
+    ELSE
+      IF b.node.children.last = NIL THEN
+        b.node.children.first := copy
+      ELSE
+        b.node.children.last.next := copy
+      END;
+      b.node.children.last := copy;
+      INC(b.node.children.len)
+    END
+  END;
+  IF ~ok THEN b.failed := TRUE END
+END ObjectPutText;
+
+(*ObjectPut adds a unique UTF-8 key and non-NIL value.*)
+PROCEDURE ObjectPut*(VAR b: ObjectBuilder; key: ARRAY OF CHAR; value: Node);
+VAR t: Text; i: INTEGER;
+BEGIN
+  t := TextNew();
+  IF t = NIL THEN
+    allocFailed := TRUE;
+    b.failed := TRUE
+  ELSE
+    i := 0;
+    WHILE (i < LEN(key)) & (key[i] # 0X) DO
+      TextAppendByte(t, ORD(key[i]));
+      INC(i)
+    END;
+    IF textFailed THEN b.failed := TRUE ELSE ObjectPutText(b, t, value) END
+  END
+END ObjectPut;
+
+(*ObjectFinish returns the immutable object and closes the builder.*)
+PROCEDURE ObjectFinish*(VAR b: ObjectBuilder): Node;
+VAR n: Node;
+BEGIN
+  n := NIL;
+  IF b.active & (~b.failed) THEN n := b.node END;
+  b.active := FALSE;
+  RETURN n
+END ObjectFinish;
+
+(*ObjectDiscard abandons an active object builder.*)
+PROCEDURE ObjectDiscard*(VAR b: ObjectBuilder);
+BEGIN
+  b.active := FALSE;
+  b.failed := FALSE;
+  b.node := NIL
+END ObjectDiscard;
+
+END Json.

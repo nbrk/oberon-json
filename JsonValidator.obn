@@ -1,0 +1,67 @@
+(*Streaming validator for standard JSON.
+Validation performs the same grammar, UTF-8, duplicate-key, and limit checks
+as JsonParser but does not allocate a value tree.
+*)
+MODULE JsonValidator;
+
+IMPORT Json, JsonIO, JsonCore;
+
+(*Validate streams one JSON document without building a value tree.*)
+PROCEDURE Validate*(reader: JsonIO.Reader; options: Json.Options; VAR err: Json.Error): Json.Result;
+VAR s: JsonCore.State; node: Json.Node; code: Json.Result;
+BEGIN
+  JsonCore.Init(s, reader, options, JsonCore.ModeValidate);
+  code := JsonCore.ParseDocument(s, node);
+  JsonCore.Error(s, err);
+  RETURN code
+END Validate;
+
+(*ValidateBuffer validates from the buffer read position.*)
+PROCEDURE ValidateBuffer*(buffer: JsonIO.Buffer; options: Json.Options; VAR err: Json.Error): Json.Result;
+VAR reader: JsonIO.Reader; code: Json.Result;
+BEGIN
+  reader := JsonIO.BufferReader(buffer);
+  IF reader = NIL THEN
+    Json.SetError(err, Json.OutOfMemory, 0, 1, 1, "out of memory");
+    code := Json.OutOfMemory
+  ELSE
+    code := Validate(reader, options, err)
+  END;
+  RETURN code
+END ValidateBuffer;
+
+(*ValidateBytes validates an explicit byte range.*)
+PROCEDURE ValidateBytes*(VAR data: ARRAY OF BYTE; len: INTEGER; options: Json.Options; VAR err: Json.Error): Json.Result;
+VAR buffer: JsonIO.Buffer; code: Json.Result;
+BEGIN
+  buffer := JsonIO.NewBuffer();
+  IF buffer = NIL THEN
+    Json.SetError(err, Json.OutOfMemory, 0, 1, 1, "out of memory");
+    code := Json.OutOfMemory
+  ELSIF ~JsonIO.BufferAppend(buffer, data, len) THEN
+    Json.SetError(err, Json.OutOfMemory, 0, 1, 1, "out of memory");
+    code := Json.OutOfMemory
+  ELSE
+    code := ValidateBuffer(buffer, options, err)
+  END;
+  RETURN code
+END ValidateBytes;
+
+(*ValidateString validates a 0X-terminated string.*)
+PROCEDURE ValidateString*(s: ARRAY OF CHAR; options: Json.Options; VAR err: Json.Error): Json.Result;
+VAR buffer: JsonIO.Buffer; code: Json.Result;
+BEGIN
+  buffer := JsonIO.NewBuffer();
+  IF buffer = NIL THEN
+    Json.SetError(err, Json.OutOfMemory, 0, 1, 1, "out of memory");
+    code := Json.OutOfMemory
+  ELSIF ~JsonIO.BufferAppendString(buffer, s) THEN
+    Json.SetError(err, Json.OutOfMemory, 0, 1, 1, "out of memory");
+    code := Json.OutOfMemory
+  ELSE
+    code := ValidateBuffer(buffer, options, err)
+  END;
+  RETURN code
+END ValidateString;
+
+END JsonValidator.

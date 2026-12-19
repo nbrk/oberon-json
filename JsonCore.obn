@@ -1,0 +1,628 @@
+(*Internal streaming JSON grammar engine shared by JsonParser and JsonValidator.
+This module is an implementation detail and is not part of the public API.
+*)
+MODULE JsonCore;
+
+IMPORT Json, JsonIO;
+
+CONST
+  ModeValidate* = 0;
+  ModeParse* = 1;
+
+TYPE
+  Mode* = INTEGER;
+  State* = RECORD
+    reader: JsonIO.Reader;
+    options: Json.Options;
+    build: BOOLEAN;
+    err: Json.Error;
+    offset, line, column: INTEGER;
+    nodes: INTEGER;
+    depth: INTEGER;
+    inChunk: ARRAY 4096 OF BYTE;
+    inLen, inPos: INTEGER;
+    eof: BOOLEAN;
+    ioCode: Json.Result;
+    failed: BOOLEAN
+  END;
+  ParseProc = PROCEDURE (VAR s: State; VAR node: Json.Node): BOOLEAN;
+  ArrayProc = PROCEDURE (VAR s: State; VAR node: Json.Node): BOOLEAN;
+  ObjectProc = PROCEDURE (VAR s: State; VAR node: Json.Node): BOOLEAN;
+  KeyNode = POINTER TO KeyNodeDesc;
+  KeyNodeDesc = RECORD
+    key: Json.Text;
+    next: KeyNode
+  END;
+
+VAR
+  parseProc: ParseProc;
+  arrayProc: ArrayProc;
+  objectProc: ObjectProc;
+
+PROCEDURE SetError*(VAR s: State; code: Json.Result; msg: ARRAY OF CHAR);
+BEGIN
+  IF ~s.failed THEN
+    s.failed := TRUE;
+    Json.SetError(s.err, code, s.offset, s.line, s.column, msg)
+  END
+END SetError;
+
+PROCEDURE Init*(VAR s: State; reader: JsonIO.Reader; options: Json.Options; mode: Mode);
+BEGIN
+  s.reader := reader;
+  s.options := options;
+  s.build := mode = ModeParse;
+  s.offset := 0;
+  s.line := 1;
+  s.column := 1;
+  s.nodes := 0;
+  s.depth := 0;
+  s.inLen := 0;
+  s.inPos := 0;
+  s.eof := FALSE;
+  s.ioCode := Json.Ok;
+  s.failed := FALSE;
+  Json.ResetAlloc();
+  Json.ClearError(s.err)
+END Init;
+
+PROCEDURE Error*(VAR s: State; VAR err: Json.Error);
+BEGIN
+  err := s.err
+END Error;
+
+PROCEDURE Fill*(VAR s: State): BOOLEAN;
+VAR count: INTEGER; code: Json.Result; ok: BOOLEAN;
+BEGIN
+  ok := FALSE;
+  IF s.inPos < s.inLen THEN
+    ok := TRUE
+  ELSIF ~s.eof THEN
+    count := 0;
+    code := JsonIO.Read(s.reader, s.inChunk, count);
+    IF code # Json.Ok THEN
+      s.ioCode := code;
+      SetError(s, Json.IoError, "input read failed")
+    ELSIF count = 0 THEN
+      s.eof := TRUE
+    ELSE
+      s.inLen := count;
+      s.inPos := 0;
+      ok := TRUE
+    END
+  END;
+  RETURN ok
+END Fill;
+
+PROCEDURE PeekRaw*(VAR s: State; VAR ch: BYTE): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := Fill(s);
+  IF ok THEN ch := s.inChunk[s.inPos] END;
+  RETURN ok
+END PeekRaw;
+
+PROCEDURE ConsumeRaw*(VAR s: State; VAR ch: BYTE): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := Fill(s);
+  IF ok THEN
+    ch := s.inChunk[s.inPos];
+    INC(s.inPos);
+    INC(s.offset);
+    IF (s.options.maxBytes > 0) & (s.offset > s.options.maxBytes) THEN
+      SetError(s, Json.LimitExceeded, "document size limit exceeded");
+      ok := FALSE
+    ELSIF ch = 10 THEN
+      INC(s.line);
+      s.column := 1
+    ELSE
+      INC(s.column)
+    END
+  END;
+  RETURN ok
+END ConsumeRaw;
+
+PROCEDURE SkipWhitespace*(VAR s: State);
+VAR ch: BYTE; ok: BOOLEAN;
+BEGIN
+  ok := PeekRaw(s, ch);
+  WHILE ok & ((ch = 32) OR (ch = 9) OR (ch = 10) OR (ch = 13)) DO
+    ok := ConsumeRaw(s, ch) & PeekRaw(s, ch)
+  END
+END SkipWhitespace;
+
+PROCEDURE IsHex(ch: BYTE): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  ok := ((ch >= ORD("0")) & (ch <= ORD("9"))) OR ((ch >= ORD("a")) & (ch <= ORD("f"))) OR ((ch >= ORD("A")) & (ch <= ORD("F")));
+  RETURN ok
+END IsHex;
+
+PROCEDURE HexValue(ch: BYTE): INTEGER;
+VAR v: INTEGER;
+BEGIN
+  IF (ch >= ORD("0")) & (ch <= ORD("9")) THEN
+    v := ch - ORD("0")
+  ELSIF (ch >= ORD("a")) & (ch <= ORD("f")) THEN
+    v := 10 + ch - ORD("a")
+  ELSE
+    v := 10 + ch - ORD("A")
+  END;
+  RETURN v
+END HexValue;
+
+PROCEDURE ReadHex4*(VAR s: State; VAR value: INTEGER): BOOLEAN;
+VAR i, d: INTEGER; ch: BYTE; ok: BOOLEAN;
+BEGIN
+  value := 0;
+  ok := TRUE;
+  i := 0;
+  WHILE ok & (i < 4) DO
+    IF ConsumeRaw(s, ch) & IsHex(ch) THEN
+      d := HexValue(ch);
+      value := value * 16 + d;
+      INC(i)
+    ELSE
+      SetError(s, Json.InvalidEscape, "invalid hexadecimal escape");
+      ok := FALSE
+    END
+  END;
+  RETURN ok
+END ReadHex4;
+
+PROCEDURE AppendUtf8*(VAR t: Json.Text; cp: INTEGER);
+BEGIN
+  IF cp < 128 THEN
+    Json.TextAppendByte(t, cp)
+  ELSIF cp < 2048 THEN
+    Json.TextAppendByte(t, 192 + cp DIV 64);
+    Json.TextAppendByte(t, 128 + cp MOD 64)
+  ELSIF cp < 65536 THEN
+    Json.TextAppendByte(t, 224 + cp DIV 4096);
+    Json.TextAppendByte(t, 128 + (cp DIV 64) MOD 64);
+    Json.TextAppendByte(t, 128 + cp MOD 64)
+  ELSE
+    Json.TextAppendByte(t, 240 + cp DIV 262144);
+    Json.TextAppendByte(t, 128 + (cp DIV 4096) MOD 64);
+    Json.TextAppendByte(t, 128 + (cp DIV 64) MOD 64);
+    Json.TextAppendByte(t, 128 + cp MOD 64)
+  END
+END AppendUtf8;
+
+PROCEDURE ReadString*(VAR s: State; VAR text: Json.Text): BOOLEAN;
+VAR ch, ch2: BYTE; cp, low: INTEGER; ok, closed: BOOLEAN; t: Json.Text;
+BEGIN
+  t := Json.TextNew();
+  ok := t # NIL;
+  IF ~ok THEN SetError(s, Json.OutOfMemory, "out of memory") END;
+  IF ok THEN
+    IF ConsumeRaw(s, ch) & (ch = 34) THEN
+      closed := FALSE;
+      WHILE ok & (~closed) & (~s.failed) DO
+        IF ~ConsumeRaw(s, ch) THEN
+          SetError(s, Json.InvalidSyntax, "unterminated string");
+          ok := FALSE
+        ELSIF ch = 34 THEN
+          closed := TRUE
+        ELSIF ch = 92 THEN
+          IF ~ConsumeRaw(s, ch2) THEN
+            SetError(s, Json.InvalidSyntax, "unterminated escape");
+            ok := FALSE
+          ELSIF ch2 = 34 THEN Json.TextAppendByte(t, 34)
+          ELSIF ch2 = 92 THEN Json.TextAppendByte(t, 92)
+          ELSIF ch2 = 47 THEN Json.TextAppendByte(t, 47)
+          ELSIF ch2 = ORD("b") THEN Json.TextAppendByte(t, 8)
+          ELSIF ch2 = ORD("f") THEN Json.TextAppendByte(t, 12)
+          ELSIF ch2 = ORD("n") THEN Json.TextAppendByte(t, 10)
+          ELSIF ch2 = ORD("r") THEN Json.TextAppendByte(t, 13)
+          ELSIF ch2 = ORD("t") THEN Json.TextAppendByte(t, 9)
+          ELSIF ch2 = ORD("u") THEN
+            IF ReadHex4(s, cp) THEN
+              IF (cp >= 55296) & (cp <= 56319) THEN
+                IF ConsumeRaw(s, ch) & (ch = 92) & ConsumeRaw(s, ch2) & (ch2 = ORD("u")) THEN
+                  IF ReadHex4(s, low) & (low >= 56320) & (low <= 57343) THEN
+                    cp := 65536 + (cp - 55296) * 1024 + (low - 56320);
+                    AppendUtf8(t, cp)
+                  ELSE
+                    SetError(s, Json.InvalidEscape, "invalid low surrogate");
+                    ok := FALSE
+                  END
+                ELSE
+                  SetError(s, Json.InvalidEscape, "missing low surrogate");
+                  ok := FALSE
+                END
+              ELSIF (cp >= 56320) & (cp <= 57343) THEN
+                SetError(s, Json.InvalidEscape, "unexpected low surrogate");
+                ok := FALSE
+              ELSE
+                AppendUtf8(t, cp)
+              END
+            ELSE
+              ok := FALSE
+            END
+          ELSE
+            SetError(s, Json.InvalidEscape, "invalid escape sequence");
+            ok := FALSE
+          END
+        ELSIF ch < 32 THEN
+          SetError(s, Json.InvalidSyntax, "control character in string");
+          ok := FALSE
+        ELSE
+          Json.TextAppendByte(t, ch)
+        END;
+        IF ok & (s.options.maxStringBytes > 0) & (Json.TextLen(t) > s.options.maxStringBytes) THEN
+          SetError(s, Json.LimitExceeded, "string size limit exceeded");
+          ok := FALSE
+        END;
+        IF ok & Json.AllocFailed() THEN
+          SetError(s, Json.OutOfMemory, "out of memory");
+          ok := FALSE
+        END
+      END
+    ELSE
+      SetError(s, Json.InvalidSyntax, "expected string");
+      ok := FALSE
+    END
+  END;
+  IF ok & (~Json.ValidUtf8(t)) THEN
+    SetError(s, Json.InvalidUtf8, "invalid UTF-8 in string");
+    ok := FALSE
+  END;
+  IF ok THEN text := t ELSE text := NIL END;
+  RETURN ok
+END ReadString;
+
+PROCEDURE ReadNumber*(VAR s: State; VAR text: Json.Text): BOOLEAN;
+VAR ch: BYTE; t: Json.Text; ok, hasDigits: BOOLEAN;
+BEGIN
+  t := Json.TextNew();
+  ok := t # NIL;
+  IF ~ok THEN SetError(s, Json.OutOfMemory, "out of memory") END;
+  IF ok THEN
+    IF PeekRaw(s, ch) & (ch = ORD("-")) THEN
+      IF ConsumeRaw(s, ch) THEN Json.TextAppendByte(t, ch) ELSE ok := FALSE END
+    END;
+    IF ok THEN
+      IF PeekRaw(s, ch) & (ch = ORD("0")) THEN
+        IF ConsumeRaw(s, ch) THEN
+          Json.TextAppendByte(t, ch);
+          IF PeekRaw(s, ch) & (ch >= ORD("0")) & (ch <= ORD("9")) THEN
+            SetError(s, Json.InvalidSyntax, "leading zero in number");
+            ok := FALSE
+          END
+        ELSE
+          ok := FALSE
+        END
+      ELSIF PeekRaw(s, ch) & (ch >= ORD("1")) & (ch <= ORD("9")) THEN
+        WHILE ok & PeekRaw(s, ch) & (ch >= ORD("0")) & (ch <= ORD("9")) DO
+          IF ConsumeRaw(s, ch) THEN Json.TextAppendByte(t, ch) ELSE ok := FALSE END
+        END
+      ELSE
+        SetError(s, Json.InvalidSyntax, "invalid number");
+        ok := FALSE
+      END
+    END;
+    IF ok & PeekRaw(s, ch) & (ch = ORD(".")) THEN
+      IF ConsumeRaw(s, ch) THEN Json.TextAppendByte(t, ch) ELSE ok := FALSE END;
+      hasDigits := FALSE;
+      WHILE ok & PeekRaw(s, ch) & (ch >= ORD("0")) & (ch <= ORD("9")) DO
+        IF ConsumeRaw(s, ch) THEN
+          Json.TextAppendByte(t, ch);
+          hasDigits := TRUE
+        ELSE
+          ok := FALSE
+        END
+      END;
+      IF ok & (~hasDigits) THEN
+        SetError(s, Json.InvalidSyntax, "invalid fraction");
+        ok := FALSE
+      END
+    END;
+    IF ok & PeekRaw(s, ch) & ((ch = ORD("e")) OR (ch = ORD("E"))) THEN
+      IF ConsumeRaw(s, ch) THEN Json.TextAppendByte(t, ch) ELSE ok := FALSE END;
+      IF ok & PeekRaw(s, ch) & ((ch = ORD("+")) OR (ch = ORD("-"))) THEN
+        IF ConsumeRaw(s, ch) THEN Json.TextAppendByte(t, ch) ELSE ok := FALSE END
+      END;
+      hasDigits := FALSE;
+      WHILE ok & PeekRaw(s, ch) & (ch >= ORD("0")) & (ch <= ORD("9")) DO
+        IF ConsumeRaw(s, ch) THEN
+          Json.TextAppendByte(t, ch);
+          hasDigits := TRUE
+        ELSE
+          ok := FALSE
+        END
+      END;
+      IF ok & (~hasDigits) THEN
+        SetError(s, Json.InvalidSyntax, "invalid exponent");
+        ok := FALSE
+      END
+    END;
+    IF ok & Json.AllocFailed() THEN
+      SetError(s, Json.OutOfMemory, "out of memory");
+      ok := FALSE
+    END
+  END;
+  IF ok THEN text := t ELSE text := NIL END;
+  RETURN ok
+END ReadNumber;
+
+PROCEDURE MatchLiteral*(VAR s: State; lit: ARRAY OF CHAR): BOOLEAN;
+VAR i: INTEGER; ch: BYTE; ok: BOOLEAN;
+BEGIN
+  ok := TRUE;
+  i := 0;
+  WHILE ok & (i < LEN(lit)) & (lit[i] # 0X) DO
+    IF ConsumeRaw(s, ch) & (ch = ORD(lit[i])) THEN
+      INC(i)
+    ELSE
+      SetError(s, Json.InvalidSyntax, "invalid literal");
+      ok := FALSE
+    END
+  END;
+  RETURN ok
+END MatchLiteral;
+
+PROCEDURE AddNode*(VAR s: State): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  INC(s.nodes);
+  ok := TRUE;
+  IF (s.options.maxNodes > 0) & (s.nodes > s.options.maxNodes) THEN
+    SetError(s, Json.LimitExceeded, "node count limit exceeded");
+    ok := FALSE
+  END;
+  RETURN ok
+END AddNode;
+
+PROCEDURE EnterDepth*(VAR s: State): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN
+  INC(s.depth);
+  ok := TRUE;
+  IF (s.options.maxDepth > 0) & (s.depth > s.options.maxDepth) THEN
+    SetError(s, Json.DepthExceeded, "nesting depth limit exceeded");
+    ok := FALSE
+  END;
+  RETURN ok
+END EnterDepth;
+
+PROCEDURE LeaveDepth*(VAR s: State);
+BEGIN
+  DEC(s.depth)
+END LeaveDepth;
+
+PROCEDURE HasKey(keys: KeyNode; key: Json.Text): BOOLEAN;
+VAR p: KeyNode; found: BOOLEAN;
+BEGIN
+  found := FALSE;
+  p := keys;
+  WHILE (p # NIL) & (~found) DO
+    IF Json.TextEquals(p.key, key) THEN found := TRUE END;
+    p := p.next
+  END;
+  RETURN found
+END HasKey;
+
+PROCEDURE AddKey(VAR keys: KeyNode; key: Json.Text): BOOLEAN;
+VAR p: KeyNode; ok: BOOLEAN;
+BEGIN
+  NEW(p);
+  ok := p # NIL;
+  IF ok THEN
+    p.key := key;
+    p.next := keys;
+    keys := p
+  END;
+  RETURN ok
+END AddKey;
+
+PROCEDURE ParseValue*(VAR s: State; VAR node: Json.Node): BOOLEAN;
+VAR ch: BYTE; txt: Json.Text; ok: BOOLEAN;
+BEGIN
+  ok := TRUE;
+  node := NIL;
+  SkipWhitespace(s);
+  IF ~PeekRaw(s, ch) THEN
+    SetError(s, Json.InvalidSyntax, "unexpected end of input");
+    ok := FALSE
+  ELSIF ch = ORD("[") THEN
+    ok := AddNode(s);
+    IF ok THEN ok := arrayProc(s, node) END
+  ELSIF ch = ORD("{") THEN
+    ok := AddNode(s);
+    IF ok THEN ok := objectProc(s, node) END
+  ELSIF ch = 34 THEN
+    ok := AddNode(s);
+    IF ok THEN ok := ReadString(s, txt) END;
+    IF ok & s.build THEN
+      node := Json.StringText(txt);
+      IF node = NIL THEN SetError(s, Json.OutOfMemory, "out of memory"); ok := FALSE END
+    END
+  ELSIF (ch = ORD("t")) OR (ch = ORD("f")) THEN
+    ok := AddNode(s);
+    IF ok THEN
+      IF ch = ORD("t") THEN ok := MatchLiteral(s, "true") ELSE ok := MatchLiteral(s, "false") END
+    END;
+    IF ok & s.build THEN
+      node := Json.Boolean(ch = ORD("t"));
+      IF node = NIL THEN SetError(s, Json.OutOfMemory, "out of memory"); ok := FALSE END
+    END
+  ELSIF ch = ORD("n") THEN
+    ok := AddNode(s);
+    IF ok THEN ok := MatchLiteral(s, "null") END;
+    IF ok & s.build THEN
+      node := Json.Null();
+      IF node = NIL THEN SetError(s, Json.OutOfMemory, "out of memory"); ok := FALSE END
+    END
+  ELSIF (ch = ORD("-")) OR ((ch >= ORD("0")) & (ch <= ORD("9"))) THEN
+    ok := AddNode(s);
+    IF ok THEN ok := ReadNumber(s, txt) END;
+    IF ok & s.build THEN
+      node := Json.NumberNode(txt);
+      IF node = NIL THEN SetError(s, Json.InvalidSyntax, "invalid number"); ok := FALSE END
+    END
+  ELSE
+    SetError(s, Json.InvalidSyntax, "unexpected character");
+    ok := FALSE
+  END;
+  RETURN ok
+END ParseValue;
+
+PROCEDURE ParseArrayImpl(VAR s: State; VAR out: Json.Node): BOOLEAN;
+VAR ch: BYTE; ok, first, done: BOOLEAN; child: Json.Node; ab: Json.ArrayBuilder;
+BEGIN
+  done := FALSE;
+  ok := ConsumeRaw(s, ch) & (ch = ORD("["));
+  IF ~ok THEN SetError(s, Json.InvalidSyntax, "expected array") END;
+  IF ok THEN ok := EnterDepth(s) END;
+  IF ok & s.build THEN
+    Json.ArrayInit(ab);
+    IF Json.ArrayFailed(ab) THEN
+      SetError(s, Json.OutOfMemory, "out of memory");
+      ok := FALSE
+    END
+  END;
+  first := TRUE;
+  WHILE ok & (~s.failed) & (~done) DO
+    SkipWhitespace(s);
+    IF ~PeekRaw(s, ch) THEN
+      SetError(s, Json.InvalidSyntax, "unterminated array");
+      ok := FALSE
+    ELSIF ch = ORD("]") THEN
+      IF ConsumeRaw(s, ch) THEN ELSE ok := FALSE END;
+      LeaveDepth(s);
+      IF s.build THEN
+        out := Json.ArrayFinish(ab);
+        IF out = NIL THEN SetError(s, Json.OutOfMemory, "out of memory"); ok := FALSE END
+      END;
+      done := TRUE
+    ELSE
+      IF ~first THEN
+        IF ch # ORD(",") THEN
+          SetError(s, Json.InvalidSyntax, "expected comma or closing bracket");
+          ok := FALSE
+        ELSE
+          IF ConsumeRaw(s, ch) THEN ELSE ok := FALSE END;
+          SkipWhitespace(s)
+        END
+      END;
+      first := FALSE;
+      IF ok THEN
+        ok := parseProc(s, child);
+        IF ok & s.build THEN
+          Json.ArrayAdd(ab, child);
+          IF Json.ArrayFailed(ab) THEN
+            SetError(s, Json.OutOfMemory, "out of memory");
+            ok := FALSE
+          END
+        END
+      END
+    END
+  END;
+  RETURN ok
+END ParseArrayImpl;
+
+PROCEDURE ParseObjectImpl(VAR s: State; VAR out: Json.Node): BOOLEAN;
+VAR ch: BYTE; ok, first, done: BOOLEAN; key: Json.Text; child: Json.Node; ob: Json.ObjectBuilder; keys: KeyNode;
+BEGIN
+  done := FALSE;
+  keys := NIL;
+  ok := ConsumeRaw(s, ch) & (ch = ORD("{"));
+  IF ~ok THEN SetError(s, Json.InvalidSyntax, "expected object") END;
+  IF ok THEN ok := EnterDepth(s) END;
+  IF ok & s.build THEN
+    Json.ObjectInit(ob);
+    IF Json.ObjectFailed(ob) THEN
+      SetError(s, Json.OutOfMemory, "out of memory");
+      ok := FALSE
+    END
+  END;
+  first := TRUE;
+  WHILE ok & (~s.failed) & (~done) DO
+    SkipWhitespace(s);
+    IF ~PeekRaw(s, ch) THEN
+      SetError(s, Json.InvalidSyntax, "unterminated object");
+      ok := FALSE
+    ELSIF ch = ORD("}") THEN
+      IF ConsumeRaw(s, ch) THEN ELSE ok := FALSE END;
+      LeaveDepth(s);
+      IF s.build THEN
+        out := Json.ObjectFinish(ob);
+        IF out = NIL THEN SetError(s, Json.OutOfMemory, "out of memory"); ok := FALSE END
+      END;
+      done := TRUE
+    ELSE
+      IF ~first THEN
+        IF ch # ORD(",") THEN
+          SetError(s, Json.InvalidSyntax, "expected comma or closing brace");
+          ok := FALSE
+        ELSE
+          IF ConsumeRaw(s, ch) THEN ELSE ok := FALSE END;
+          SkipWhitespace(s)
+        END
+      END;
+      first := FALSE;
+      IF ok THEN
+        ok := ReadString(s, key);
+        IF ok & HasKey(keys, key) THEN
+          SetError(s, Json.DuplicateKey, "duplicate object key");
+          ok := FALSE
+        END
+      END;
+      IF ok THEN
+        IF ~AddKey(keys, key) THEN
+          SetError(s, Json.OutOfMemory, "out of memory");
+          ok := FALSE
+        END
+      END;
+      IF ok THEN
+        SkipWhitespace(s);
+        IF ~ConsumeRaw(s, ch) OR (ch # ORD(":")) THEN
+          SetError(s, Json.InvalidSyntax, "expected colon");
+          ok := FALSE
+        END
+      END;
+      IF ok THEN
+        SkipWhitespace(s);
+        ok := parseProc(s, child);
+        IF ok & s.build THEN
+          Json.ObjectPutText(ob, key, child);
+          IF Json.ObjectFailed(ob) THEN
+            SetError(s, Json.OutOfMemory, "out of memory");
+            ok := FALSE
+          END
+        END
+      END
+    END
+  END;
+  RETURN ok
+END ParseObjectImpl;
+
+PROCEDURE ParseDocument*(VAR s: State; VAR node: Json.Node): Json.Result;
+VAR ok: BOOLEAN; ch: BYTE; code: Json.Result;
+BEGIN
+  node := NIL;
+  parseProc := ParseValue;
+  arrayProc := ParseArrayImpl;
+  objectProc := ParseObjectImpl;
+  SkipWhitespace(s);
+  ok := ParseValue(s, node);
+  IF ok THEN
+    SkipWhitespace(s);
+    IF PeekRaw(s, ch) THEN
+      SetError(s, Json.InvalidSyntax, "trailing data after JSON value");
+      ok := FALSE
+    END
+  END;
+  IF s.ioCode # Json.Ok THEN
+    code := s.ioCode
+  ELSIF s.failed THEN
+    code := s.err.code
+  ELSE
+    code := Json.Ok
+  END;
+  RETURN code
+END ParseDocument;
+
+END JsonCore.

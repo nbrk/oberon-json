@@ -1,0 +1,273 @@
+(*Standard JSON emitter for immutable Json.Node trees.
+Output is compact UTF-8 by default. Pretty-printing and ASCII-only escaping
+are enabled through Json.EmitOptions.
+*)
+MODULE JsonEmitter;
+
+IMPORT Json, JsonIO;
+
+TYPE
+  Context = POINTER TO ContextDesc;
+  ContextDesc = RECORD
+    writer: JsonIO.Writer;
+    options: Json.EmitOptions;
+    depth: INTEGER;
+    failed: BOOLEAN;
+    code: Json.Result
+  END;
+
+PROCEDURE Fail(VAR c: Context; code: Json.Result);
+BEGIN
+  IF ~c.failed THEN
+    c.failed := TRUE;
+    c.code := code
+  END
+END Fail;
+
+PROCEDURE WriteByte(VAR c: Context; value: BYTE);
+VAR data: ARRAY 1 OF BYTE; code: Json.Result;
+BEGIN
+  IF ~c.failed THEN
+    data[0] := value;
+    code := JsonIO.Write(c.writer, data, 1);
+    IF code # Json.Ok THEN Fail(c, code) END
+  END
+END WriteByte;
+
+PROCEDURE WriteString(VAR c: Context; s: ARRAY OF CHAR);
+VAR data: ARRAY 256 OF BYTE; i, n, chunk: INTEGER; code: Json.Result;
+BEGIN
+  i := 0;
+  WHILE (i < LEN(s)) & (s[i] # 0X) & (~c.failed) DO
+    n := 0;
+    WHILE (n < LEN(data)) & (i < LEN(s)) & (s[i] # 0X) DO
+      data[n] := ORD(s[i]);
+      INC(n);
+      INC(i)
+    END;
+    chunk := n;
+    IF chunk > 0 THEN
+      code := JsonIO.Write(c.writer, data, chunk);
+      IF code # Json.Ok THEN Fail(c, code) END
+    END
+  END
+END WriteString;
+
+PROCEDURE WriteText(VAR c: Context; t: Json.Text);
+VAR data: ARRAY 256 OF BYTE; i, n: INTEGER; code: Json.Result;
+BEGIN
+  i := 0;
+  WHILE (i < Json.TextLen(t)) & (~c.failed) DO
+    n := 0;
+    WHILE (n < LEN(data)) & (i < Json.TextLen(t)) DO
+      data[n] := Json.TextGet(t, i);
+      INC(n);
+      INC(i)
+    END;
+    code := JsonIO.Write(c.writer, data, n);
+    IF code # Json.Ok THEN Fail(c, code) END
+  END
+END WriteText;
+
+PROCEDURE WriteIndent(VAR c: Context; depth: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  i := 0;
+  WHILE (i < depth * c.options.indent) & (~c.failed) DO
+    WriteByte(c, 32);
+    INC(i)
+  END
+END WriteIndent;
+
+PROCEDURE HexDigit(value: INTEGER): CHAR;
+VAR d: INTEGER; ch: CHAR;
+BEGIN
+  d := value MOD 16;
+  IF d < 10 THEN ch := CHR(ORD("0") + d) ELSE ch := CHR(ORD("A") + d - 10) END;
+  RETURN ch
+END HexDigit;
+
+PROCEDURE WriteUnicodeEscape(VAR c: Context; cp: INTEGER);
+BEGIN
+  WriteByte(c, 92);
+  WriteByte(c, ORD("u"));
+  WriteByte(c, ORD(HexDigit(cp DIV 4096)));
+  WriteByte(c, ORD(HexDigit((cp DIV 256) MOD 16)));
+  WriteByte(c, ORD(HexDigit((cp DIV 16) MOD 16)));
+  WriteByte(c, ORD(HexDigit(cp MOD 16)))
+END WriteUnicodeEscape;
+
+PROCEDURE WriteQuotedText(VAR c: Context; t: Json.Text);
+VAR i, n: INTEGER; b, b2, b3, b4: BYTE; cp: INTEGER;
+BEGIN
+  WriteByte(c, 34);
+  i := 0;
+  n := Json.TextLen(t);
+  WHILE (i < n) & (~c.failed) DO
+    b := Json.TextGet(t, i);
+    IF b = 34 THEN
+      WriteByte(c, 92); WriteByte(c, 34); INC(i)
+    ELSIF b = 92 THEN
+      WriteByte(c, 92); WriteByte(c, 92); INC(i)
+    ELSIF b = 8 THEN
+      WriteByte(c, 92); WriteByte(c, ORD("b")); INC(i)
+    ELSIF b = 12 THEN
+      WriteByte(c, 92); WriteByte(c, ORD("f")); INC(i)
+    ELSIF b = 10 THEN
+      WriteByte(c, 92); WriteByte(c, ORD("n")); INC(i)
+    ELSIF b = 13 THEN
+      WriteByte(c, 92); WriteByte(c, ORD("r")); INC(i)
+    ELSIF b = 9 THEN
+      WriteByte(c, 92); WriteByte(c, ORD("t")); INC(i)
+    ELSIF b < 32 THEN
+      WriteUnicodeEscape(c, b); INC(i)
+    ELSIF b < 128 THEN
+      WriteByte(c, b); INC(i)
+    ELSIF c.options.escapeNonASCII THEN
+      IF (b >= 194) & (b <= 223) & (i + 1 < n) THEN
+        b2 := Json.TextGet(t, i + 1);
+        cp := (b - 192) * 64 + (b2 - 128);
+        WriteUnicodeEscape(c, cp);
+        INC(i, 2)
+      ELSIF (b >= 224) & (b <= 239) & (i + 2 < n) THEN
+        b2 := Json.TextGet(t, i + 1);
+        b3 := Json.TextGet(t, i + 2);
+        cp := (b - 224) * 4096 + (b2 - 128) * 64 + (b3 - 128);
+        WriteUnicodeEscape(c, cp);
+        INC(i, 3)
+      ELSIF (b >= 240) & (b <= 244) & (i + 3 < n) THEN
+        b2 := Json.TextGet(t, i + 1);
+        b3 := Json.TextGet(t, i + 2);
+        b4 := Json.TextGet(t, i + 3);
+        cp := (b - 240) * 262144 + (b2 - 128) * 4096 + (b3 - 128) * 64 + (b4 - 128);
+        cp := cp - 65536;
+        WriteUnicodeEscape(c, 55296 + cp DIV 1024);
+        WriteUnicodeEscape(c, 56320 + cp MOD 1024);
+        INC(i, 4)
+      ELSE
+        Fail(c, Json.InvalidUtf8);
+        INC(i)
+      END
+    ELSE
+      WriteByte(c, b);
+      INC(i)
+    END
+  END;
+  WriteByte(c, 34)
+END WriteQuotedText;
+
+PROCEDURE EmitValue(VAR c: Context; node: Json.Node);
+VAR kind: Json.Kind; len, i: INTEGER; text: Json.Text; bval: BOOLEAN; key: Json.Text;
+BEGIN
+  IF c.failed THEN
+    node := NIL
+  ELSIF node = NIL THEN
+    Fail(c, Json.InvalidArgument)
+  ELSE
+    kind := Json.KindOf(node);
+  IF kind = Json.KindNull THEN
+    WriteString(c, "null")
+  ELSIF kind = Json.KindBoolean THEN
+    ASSERT(Json.BoolValue(node, bval));
+    IF bval THEN WriteString(c, "true") ELSE WriteString(c, "false") END
+  ELSIF kind = Json.KindNumber THEN
+    ASSERT(Json.NumberText(node, text));
+    WriteText(c, text)
+  ELSIF kind = Json.KindString THEN
+    ASSERT(Json.TextValue(node, text));
+    WriteQuotedText(c, text)
+  ELSIF kind = Json.KindArray THEN
+    len := Json.Length(node);
+    WriteByte(c, ORD("["));
+    INC(c.depth);
+    i := 0;
+    WHILE (i < len) & (~c.failed) DO
+      IF i > 0 THEN WriteByte(c, ORD(",")) END;
+      IF c.options.pretty THEN
+        WriteByte(c, 10);
+        WriteIndent(c, c.depth)
+      END;
+      EmitValue(c, Json.At(node, i));
+      INC(i)
+    END;
+    DEC(c.depth);
+    IF c.options.pretty & (len > 0) THEN
+      WriteByte(c, 10);
+      WriteIndent(c, c.depth)
+    END;
+    WriteByte(c, ORD("]"))
+  ELSIF kind = Json.KindObject THEN
+    len := Json.Length(node);
+    WriteByte(c, ORD("{"));
+    INC(c.depth);
+    i := 0;
+    WHILE (i < len) & (~c.failed) DO
+      IF i > 0 THEN WriteByte(c, ORD(",")) END;
+      IF c.options.pretty THEN
+        WriteByte(c, 10);
+        WriteIndent(c, c.depth)
+      END;
+      ASSERT(Json.KeyAt(node, i, key));
+      WriteQuotedText(c, key);
+      IF c.options.pretty THEN WriteByte(c, ORD(":")); WriteByte(c, 32) ELSE WriteByte(c, ORD(":")) END;
+      EmitValue(c, Json.ValueAt(node, i));
+      INC(i)
+    END;
+    DEC(c.depth);
+    IF c.options.pretty & (len > 0) THEN
+      WriteByte(c, 10);
+      WriteIndent(c, c.depth)
+    END;
+    WriteByte(c, ORD("}"))
+  ELSE
+    Fail(c, Json.InvalidArgument)
+  END
+  END
+END EmitValue;
+
+(*Emit serializes an immutable node tree to a streaming writer.*)
+PROCEDURE Emit*(node: Json.Node; writer: JsonIO.Writer; options: Json.EmitOptions; VAR err: Json.Error): Json.Result;
+VAR c: Context; code: Json.Result;
+BEGIN
+  Json.ClearError(err);
+  IF (node = NIL) OR (writer = NIL) THEN
+    Json.SetError(err, Json.InvalidArgument, 0, 1, 1, "invalid argument");
+    code := Json.InvalidArgument
+  ELSE
+    NEW(c);
+    IF c = NIL THEN
+      Json.SetError(err, Json.OutOfMemory, 0, 1, 1, "out of memory");
+      code := Json.OutOfMemory
+    ELSE
+      c.writer := writer;
+      c.options := options;
+      c.depth := 0;
+      c.failed := FALSE;
+      c.code := Json.Ok;
+      EmitValue(c, node);
+      IF c.failed THEN
+        Json.SetError(err, c.code, 0, 1, 1, "emission failed");
+        code := c.code
+      ELSE
+        code := Json.Ok
+      END
+    END
+  END;
+  RETURN code
+END Emit;
+
+(*EmitBuffer appends a serialized node tree to a buffer.*)
+PROCEDURE EmitBuffer*(node: Json.Node; buffer: JsonIO.Buffer; options: Json.EmitOptions; VAR err: Json.Error): Json.Result;
+VAR writer: JsonIO.Writer; code: Json.Result;
+BEGIN
+  writer := JsonIO.BufferWriter(buffer);
+  IF writer = NIL THEN
+    Json.SetError(err, Json.OutOfMemory, 0, 1, 1, "out of memory");
+    code := Json.OutOfMemory
+  ELSE
+    code := Emit(node, writer, options, err)
+  END;
+  RETURN code
+END EmitBuffer;
+
+END JsonEmitter.
