@@ -299,6 +299,28 @@ BEGIN
   RETURN t
 END BufferText;
 
+(*BufferToString copies the stored bytes into a 0X-terminated string.*)
+PROCEDURE BufferToString*(b: Buffer; VAR s: ARRAY OF CHAR): BOOLEAN;
+VAR c: Chunk; i, dst: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := (b # NIL) & (b.len < LEN(s));
+  IF ok THEN
+    dst := 0;
+    c := b.head;
+    WHILE c # NIL DO
+      i := 0;
+      WHILE i < c.len DO
+        s[dst] := CHR(c.data[i]);
+        INC(dst);
+        INC(i)
+      END;
+      c := c.next
+    END;
+    s[dst] := 0X
+  END;
+  RETURN ok
+END BufferToString;
+
 PROCEDURE BufferRead(ctx: Context; VAR data: ARRAY OF BYTE; VAR count: INTEGER): Json.Result;
 VAR b: Buffer; n, code: INTEGER;
 BEGIN
